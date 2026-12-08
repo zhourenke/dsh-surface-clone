@@ -13,7 +13,7 @@ import type SessionPersistence from '@deepseek-ai/dsh-session-persistence';
 import type { Workspace } from '@deepseek-ai/dsh-workspace';
 import type { AttachmentCheckerLike } from './attachments.js';
 import type { CloneStats } from './plan.js';
-import type { ToolHistorySnapshot } from './source.js';
+import type { SessionSettings, ToolHistorySnapshot } from './source.js';
 /** One cold projection block: the cache's own watermark and whole wire values. */
 export interface ColdProjectionLike {
     /** Seq of the last event the values reflect, in the cache's sequence space. */
@@ -83,6 +83,8 @@ export interface CloneResult {
     readonly workspace: Workspace;
     /** Durable title on the target, when one exists. */
     readonly title?: string;
+    /** Session-scoped switches the target carries. */
+    readonly settings: SessionSettings;
     /** Plan statistics. */
     readonly stats: CloneStats;
     /** Whether an earlier attempt already stored the target. */
@@ -98,6 +100,8 @@ export interface ClonePreviewResult {
     readonly workspace: Workspace;
     /** Durable title on the target, when one exists or is planned. */
     readonly title?: string;
+    /** Session-scoped switches the target carries, or would carry. */
+    readonly settings: SessionSettings;
     /** Plan statistics. */
     readonly stats: CloneStats;
     /** Whether the target is already stored for this cut. */

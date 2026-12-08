@@ -19,7 +19,7 @@ import { SurfaceCloneError, errorText } from './errors.js'
 import { planSurfaceClone } from './plan.js'
 import type { ClonePlan, CloneStats } from './plan.js'
 import { preflightPlan, verifyStoredClone } from './preflight.js'
-import type { ToolHistorySnapshot } from './source.js'
+import type { SessionSettings, ToolHistorySnapshot } from './source.js'
 import { chooseCloneTitle, sourceTitleOf } from './title.js'
 
 /** One cold projection block: the cache's own watermark and whole wire values. */
@@ -103,6 +103,8 @@ export interface CloneResult {
   readonly workspace: Workspace
   /** Durable title on the target, when one exists. */
   readonly title?: string
+  /** Session-scoped switches the target carries. */
+  readonly settings: SessionSettings
   /** Plan statistics. */
   readonly stats: CloneStats
   /** Whether an earlier attempt already stored the target. */
@@ -119,6 +121,8 @@ export interface ClonePreviewResult {
   readonly workspace: Workspace
   /** Durable title on the target, when one exists or is planned. */
   readonly title?: string
+  /** Session-scoped switches the target carries, or would carry. */
+  readonly settings: SessionSettings
   /** Plan statistics. */
   readonly stats: CloneStats
   /** Whether the target is already stored for this cut. */
@@ -377,6 +381,7 @@ export async function previewSurfaceClone(
     header: stored?.header ?? plan.header,
     workspace,
     ...(title === undefined ? {} : { title }),
+    settings: plan.settings,
     stats: plan.stats,
     reused: stored !== undefined,
   }
@@ -411,6 +416,7 @@ export async function createSurfaceClone(
       header: stored.header,
       workspace,
       ...(title === undefined ? {} : { title }),
+      settings: plan.settings,
       stats: plan.stats,
       reused: true,
     }
@@ -468,6 +474,7 @@ export async function createSurfaceClone(
     header: stored.header,
     workspace,
     ...(plan.title === undefined ? {} : { title: plan.title }),
+    settings: plan.settings,
     stats: plan.stats,
     reused: false,
   }

@@ -14,6 +14,7 @@
  */
 
 import type { CloneStats } from './plan.js'
+import type { SessionSettings } from './source.js'
 
 /**
  * Format a byte count with binary units.
@@ -69,8 +70,36 @@ export interface CloneReport {
   readonly cwd?: string
   /** Durable title on the target, when one exists. */
   readonly title?: string
+  /** Session-scoped switches the target carries. */
+  readonly settings?: SessionSettings
   /** Plan statistics. */
   readonly stats: CloneStats
+}
+
+/**
+ * Lines describing how the clone will run.
+ *
+ * The sandbox and approval knobs are the effective facts and are printed even
+ * when a preset identity exists: a knob changed after the preset was chosen
+ * makes the session report a custom state, so the identity alone can mislead.
+ * @param settings - switches the clone carries.
+ * @returns zero or more labelled lines.
+ */
+function settingsLines(settings: SessionSettings | undefined): string[] {
+  if (settings === undefined) return []
+  const knobs: string[] = []
+  if (settings.sandbox !== undefined) knobs.push(`sandbox ${settings.sandbox}`)
+  if (settings.approval !== undefined) knobs.push(`approval ${settings.approval}`)
+  const preset = settings.preset === undefined ? '' : `${knobs.length === 0 ? '' : ' '}(preset ${settings.preset})`
+  const permission =
+    knobs.length === 0
+      ? (settings.preset === undefined ? undefined : `Permission: preset ${settings.preset}`)
+      : `Permission: ${knobs.join(', ')}${preset}`
+  return [
+    ...(permission === undefined ? [] : [permission]),
+    ...(settings.teamEnabled === undefined ? [] : [`Team collaboration: ${settings.teamEnabled ? 'on' : 'off'}`]),
+    ...(settings.planActive === undefined ? [] : [`Plan mode: ${settings.planActive ? 'on' : 'off'}`]),
+  ]
 }
 
 /**
@@ -87,6 +116,7 @@ function reportText(outcome: string, report: CloneReport): string {
     `Workspace: ${JSON.stringify(report.workspaceTitle)}`,
     ...(report.cwd === undefined ? [] : [`Working directory: ${JSON.stringify(report.cwd)}`]),
     ...(report.title === undefined ? [] : [`Title: ${report.title}`]),
+    ...settingsLines(report.settings),
     formatStats(report.stats),
   ].join('\n')
 }

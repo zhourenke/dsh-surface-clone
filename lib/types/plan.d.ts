@@ -7,7 +7,7 @@
  */
 import type { Message } from '@deepseek-ai/dsh-llm';
 import type { EpochHeader, SessionEvent, SessionHeader, SessionId as SessionIdType, SessionMessageProjection, SurfaceFoldResult } from '@deepseek-ai/dsh-session';
-import type { ToolHistorySnapshot } from './source.js';
+import type { SessionSettings, ToolHistorySnapshot } from './source.js';
 /** Observable size and composition of one planned clone. */
 export interface CloneStats {
     /** Events in the source log at the cut. */
@@ -65,6 +65,8 @@ export interface ClonePlan {
     readonly sourceRequestHeader?: EpochHeader;
     /** Durable title appended to the target, when one is planned. */
     readonly title?: string;
+    /** Session-scoped switches carried into the target. */
+    readonly settings: SessionSettings;
     /** Plan statistics. */
     readonly stats: CloneStats;
 }

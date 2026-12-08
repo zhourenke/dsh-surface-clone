@@ -214,9 +214,15 @@ test('planner preserves the visible surface, native tool pairing, and full tool 
 
   const keptTypes = plan.events.map((event) => event.type)
   assert.ok(!keptTypes.includes('assistant/attempt'))
-  assert.ok(!keptTypes.includes('permission/preset'))
   assert.ok(keptTypes.includes('tool/call'))
   assert.ok(keptTypes.includes('tool/result'))
+
+  // A session-scoped switch is log-only: it seeds the clone's own state instead
+  // of becoming a message, but it must travel instead of reverting to a default.
+  const preset = plan.events.find((event) => event.type === 'permission/preset')
+  assert.deepEqual(preset.data, { preset: 'danger-full-access' })
+  assert.equal(preset.surfaceOp, undefined)
+  assert.deepEqual(plan.settings, { preset: 'danger-full-access' })
 
   const result = plan.events.find((event) => event.type === 'tool/result')
   assert.equal(result.data.message.id, 'msg-tool-1')
@@ -235,6 +241,91 @@ test('planner preserves the visible surface, native tool pairing, and full tool 
   assert.equal(block.name, call.data.name)
   assert.equal(block.arguments, call.data.arguments)
   assert.equal(call.data.arguments, '{"path":"a.txt"}')
+})
+
+/** Event types that carry session-scoped switches rather than history. */
+const SWITCH_TYPES = new Set([
+  'model/selection',
+  'agent-preset/selected',
+  'working-directory/change',
+  'permission/preset',
+  'sandbox/mode',
+  'approval/policy',
+  'team/mode',
+  'plan/mode',
+])
+
+/** One settled turn whose log records every session-scoped switch. */
+function settingsSource(id = 'session-settings', teamEnabled = true) {
+  const f = fixture()
+  f.add('model/selection', { provider: 'provider-a', model: 'model-a' })
+  f.add('agent-preset/selected', { agentPreset: 'solo' })
+  f.add('working-directory/change', { cwd: CWD })
+  f.add('permission/preset', { preset: 'danger-full-access' })
+  f.add('sandbox/mode', { mode: 'danger-full-access' })
+  f.add('approval/policy', { policy: 'never' })
+  f.add('team/mode', { enabled: teamEnabled })
+  f.add('plan/mode', { active: true })
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  return capturedSource(id, f.header(id), f.events)
+}
+
+test('session-scoped switches travel with the clone instead of reverting to defaults', () => {
+  const source = settingsSource()
+  const plan = planOf(source)
+  preflightPlan(plan)
+  assert.deepEqual(plan.sourceMessages, source.messages)
+  // The host folds each of these to decide how the session runs; a new root
+  // session inherits none of them, so the clone has to record them itself.
+  assert.deepEqual(plan.settings, {
+    preset: 'danger-full-access',
+    sandbox: 'danger-full-access',
+    approval: 'never',
+    teamEnabled: true,
+    planActive: true,
+  })
+  for (const [type, data] of [
+    ['model/selection', { provider: 'provider-a', model: 'model-a' }],
+    ['agent-preset/selected', { agentPreset: 'solo' }],
+    ['working-directory/change', { cwd: CWD }],
+    ['permission/preset', { preset: 'danger-full-access' }],
+    ['sandbox/mode', { mode: 'danger-full-access' }],
+    ['approval/policy', { policy: 'never' }],
+    ['team/mode', { enabled: true }],
+    ['plan/mode', { active: true }],
+  ]) {
+    const event = plan.events.find((candidate) => candidate.type === type)
+    assert.ok(event !== undefined, `expected the clone to carry ${type}`)
+    assert.deepEqual(event.data, data)
+    assert.equal(event.surfaceOp, undefined, `${type} must stay log-only`)
+  }
+  // The switches are part of the clone, so specifying a different one yields a
+  // different target instead of silently reusing a clone with stale settings.
+  const other = planOf(settingsSource('session-settings', false))
+  assert.equal(other.settings.teamEnabled, false)
+  assert.notEqual(other.header.id, plan.header.id)
+})
+
+test('a source that recorded no switch plans a clone without any', () => {
+  const source = settingsSource()
+  const events = source.events
+    .filter((event) => !SWITCH_TYPES.has(event.type))
+    .map((event, index) => ({ ...event, seq: SessionSeq(index) }))
+  const plain = {
+    ...source,
+    events,
+    messages: Session.create(source.header.id, events, source.header).deriveMessages(),
+  }
+  const plan = planOf(plain)
+  preflightPlan(plan)
+  assert.deepEqual(plan.settings, {})
+  assert.deepEqual(plan.events.filter((event) => SWITCH_TYPES.has(event.type)), [])
 })
 
 test('planned events pass the released V4 artifact validator', () => {
@@ -1539,6 +1630,8 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     assert.match(preview.text, /^Working directory: /m)
     assert.match(preview.text, /^Turns: \d+$/m)
     assert.match(preview.text, /^Steps: \d+$/m)
+    // How the clone will run is part of the report, so a preview states it too.
+    assert.match(preview.text, /^Permission: preset danger-full-access$/m)
     assert.equal((await persistence.list()).length, before)
     assert.equal(published.length, 0)
 

@@ -37,8 +37,9 @@ import {
   assertSettledSource,
   assertSupportedSource,
   effectiveState,
+  sessionSettingsOf,
 } from './source.js'
-import type { ToolHistorySnapshot } from './source.js'
+import type { SessionSettings, ToolHistorySnapshot } from './source.js'
 
 /** Observable size and composition of one planned clone. */
 export interface CloneStats {
@@ -98,6 +99,8 @@ export interface ClonePlan {
   readonly sourceRequestHeader?: EpochHeader
   /** Durable title appended to the target, when one is planned. */
   readonly title?: string
+  /** Session-scoped switches carried into the target. */
+  readonly settings: SessionSettings
   /** Plan statistics. */
   readonly stats: CloneStats
 }
@@ -560,9 +563,23 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   }
 
   // Effective log-only state first: it seeds the target projections before the
-  // first turn. Permission/approval/sandbox state is deliberately NOT copied.
-  // These events are read for their values, never for their time, so they are
-  // anchored at the first visible event instead of dragging the clock past it.
+  // first turn. These events are read for their values, never for their time,
+  // so they are anchored at the first visible event instead of dragging the
+  // clock past it.
+  //
+  // Everything in this list is session-scoped state that the host folds from
+  // the log to decide how the session runs, and every projection reading it
+  // falls back to the composition default when the log carries no record. A
+  // clone is a new root session with no inherited prefix, so it inherits none
+  // of this implicitly: dropping the records would silently re-pin the clone to
+  // the deployment default — the model the user did not pick, the permission
+  // preset the source was not running under, collaboration switched off. The
+  // list therefore covers the model, the agent preset, the working directory,
+  // and each switch the user set on the source session.
+  //
+  // What stays behind is the source's own run state rather than a setting of
+  // it: open turns and steps, the pending inbox, goals, jobs, schedules, team
+  // members and tasks, and every approval that already happened.
   let entryTime = input.now ?? input.createdAt
   for (const event of nodeEvents) {
     if (event.time < entryTime) entryTime = event.time
@@ -575,11 +592,19 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     ['model/selection', state.modelSelection],
     ['agent-preset/selected', state.agentPreset],
     ['working-directory/change', state.workingDirectory],
+    ['permission/preset', state.permissionPreset],
+    ['sandbox/mode', state.sandboxMode],
+    ['approval/policy', state.approvalPolicy],
+    ['team/mode', state.teamMode],
+    ['plan/mode', state.planMode],
   ] as const) {
     if (event === undefined || !KNOWN_SESSION_EVENT_TYPES.has(type)) continue
     pushLogOnly(type, cloneJson(event.data), entryTime)
     copied.add(event.seq)
   }
+  // Read back what was actually emitted: the report must describe the clone,
+  // not what the source log happened to contain.
+  const settings = sessionSettingsOf(events)
 
   // The visible system head anchors the surface but is no turn of its own: the
   // conversation view renders no message for a system prompt, so a turn holding
@@ -1037,6 +1062,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     ...(input.sourceToolHistory === undefined ? {} : { sourceToolHistory: input.sourceToolHistory }),
     ...(sourceRequestHeader === undefined ? {} : { sourceRequestHeader }),
     ...(input.title === undefined ? {} : { title: input.title }),
+    settings,
     stats: {
       ...stats,
       outputEventCount: events.length,

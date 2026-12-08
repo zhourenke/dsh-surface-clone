@@ -96,6 +96,16 @@ export interface EffectiveState {
     readonly agentPreset?: SessionEvent;
     /** Latest working-directory change, if any. */
     readonly workingDirectory?: SessionEvent;
+    /** Latest recorded permission-preset identity, if any. */
+    readonly permissionPreset?: SessionEvent;
+    /** Latest recorded sandbox (file policy) mode, if any. */
+    readonly sandboxMode?: SessionEvent;
+    /** Latest recorded approval policy, if any. */
+    readonly approvalPolicy?: SessionEvent;
+    /** Latest agent-team collaboration switch, if any. */
+    readonly teamMode?: SessionEvent;
+    /** Latest plan-mode switch, if any. */
+    readonly planMode?: SessionEvent;
     /** Latest request header in force. */
     readonly requestHeader?: SessionEvent;
 }
@@ -105,3 +115,31 @@ export interface EffectiveState {
  * @returns the latest state events.
  */
 export declare function effectiveState(events: readonly SessionEvent[]): EffectiveState;
+/**
+ * Durable session-scoped switches the user set on a session.
+ *
+ * These are settings, not history: the host folds them from the log to decide
+ * how the session runs, and every projection that reads them defaults to the
+ * deployment's composition default when the log carries no record. A clone is a
+ * new root session, so nothing is inherited implicitly — without these records
+ * the clone silently runs under the composition default instead of the setting
+ * the source was actually using.
+ */
+export interface SessionSettings {
+    /** Last permission-preset identity the session recorded. */
+    readonly preset?: string;
+    /** Effective file policy recorded for the session. */
+    readonly sandbox?: string;
+    /** Effective approval policy recorded for the session. */
+    readonly approval?: string;
+    /** Agent-team collaboration switch. */
+    readonly teamEnabled?: boolean;
+    /** Plan-mode switch. */
+    readonly planActive?: boolean;
+}
+/**
+ * Read the session-scoped switches recorded in a log.
+ * @param events - a source cut, or a planned or stored clone log.
+ * @returns the switches the log actually carries; absent switches stay absent.
+ */
+export declare function sessionSettingsOf(events: readonly SessionEvent[]): SessionSettings;

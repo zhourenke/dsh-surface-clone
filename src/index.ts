@@ -4,8 +4,12 @@
  *
  * One settled source cut becomes one dense target log: the visible system,
  * user, assistant, tool-call, and tool-result records keep their original
- * identity and content, while shadowed history, attempts, retries, permissions,
- * and run state stay behind. A running turn, pending inbox, open compaction,
+ * identity and content, while shadowed history, attempts, retries, approvals the
+ * source already answered, and run state stay behind. Session-scoped switches do
+ * travel: a clone is a new root session that inherits nothing implicitly, so the
+ * model, the agent preset, the working directory, the permission preset with its
+ * sandbox and approval knobs, agent-team collaboration, and plan mode are all
+ * re-recorded on the target. A running turn, pending inbox, open compaction,
  * unsupported projection, or incomplete tool pair is refused loudly.
  *
  * @module @zhourenke/dsh-surface-clone
@@ -54,8 +58,8 @@ export type {
 export { planSurfaceClone } from './plan.js'
 export type { ClonePlan, CloneStats, PlanInput } from './plan.js'
 export { preflightPlan, verifyStoredClone } from './preflight.js'
-export { snapshotLiveSource } from './source.js'
-export type { ToolHistorySnapshot } from './source.js'
+export { snapshotLiveSource, sessionSettingsOf } from './source.js'
+export type { SessionSettings, ToolHistorySnapshot } from './source.js'
 
 /** Plugin identity used by the bundle patch. */
 export const name = 'surface-clone'
@@ -227,6 +231,7 @@ function reportOf(
     readonly header: SessionHeader
     readonly workspace: { readonly title: string }
     readonly title?: string
+    readonly settings: CloneReport['settings']
     readonly stats: CloneReport['stats']
   },
 ): CloneReport {
@@ -236,6 +241,7 @@ function reportOf(
     workspaceTitle: result.workspace.title,
     ...(result.header.cwd === undefined ? {} : { cwd: result.header.cwd }),
     ...(result.title === undefined ? {} : { title: result.title }),
+    settings: result.settings,
     stats: result.stats,
   }
 }

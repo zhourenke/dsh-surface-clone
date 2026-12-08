@@ -13,6 +13,7 @@
  * @module @zhourenke/dsh-surface-clone/format
  */
 import type { CloneStats } from './plan.js';
+import type { SessionSettings } from './source.js';
 /**
  * Format a byte count with binary units.
  * @param bytes - non-negative byte count.
@@ -39,6 +40,8 @@ export interface CloneReport {
     readonly cwd?: string;
     /** Durable title on the target, when one exists. */
     readonly title?: string;
+    /** Session-scoped switches the target carries. */
+    readonly settings?: SessionSettings;
     /** Plan statistics. */
     readonly stats: CloneStats;
 }
