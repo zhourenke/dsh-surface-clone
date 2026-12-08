@@ -8,8 +8,9 @@
 - **零模型调用、零工具执行。** 所有工作都是纯数据转换 + 宿主持久化；命令处理器不访问 `llm` 或 `tools` 服务。
 - **严格模式。** 无法证明等价的输入直接拒绝，绝不静默摘要、截断、补造 `tool/result` 或退回全量 fork。
 - **源 Agent 的运行时状态不迁移。** 运行中的工具执行器、审批、后台任务、子代理运行状态仍属于源会话；首版要求源 Agent `status === 'idle'` 且 inbox 为空。
+- **会话级开关随克隆迁移。** 目标是非 seeded 的新根会话，宿主不会替它继承任何折叠状态；凡是宿主“从日志折叠出如何运行会话”的开关，必须在计划里重新记录，否则克隆会静默落到部署组合默认值（模型、权限预设与其 sandbox/approval 两个旋钮、团队协作、计划模式、工作目录、agent 预设）。与之相对，属于源会话自身执行过程的状态（开放轮次、inbox、审批历史、goal、job、schedule、团队成员与任务）一律不迁移。
 - **预览与写入共用同一条准备路径。** `preview` 与 `apply` 都走 `prepareClone()`：规划、两份宿主校验、附件可达性、工作区归属、已落盘目标的逐事件前缀复验完全一致，只有写入、冷读回验、挂接三步是 `apply` 独有。因此预览失败的位置就是写入会失败的位置，预览报告的目标 id、工作区、工作目录、标题与统计也与写入逐字一致；唯一无法预览的是并发创建竞态与写盘本身。
-- **命令结果只有一个字段集。** `format.ts` 的 `CloneReport` 决定 preview / 新建 / 复用三种结果的字段与顺序（outcome 行、目标、来源、工作区、工作目录、标题、统计），三个入口不允许各自拼装。这样预览才真的能替代一次写入后才知道结果。
+- **命令结果只有一个字段集。** `format.ts` 的 `CloneReport` 决定 preview / 新建 / 复用三种结果的字段与顺序（outcome 行、目标、来源、工作区、工作目录、标题、会话开关、统计），三个入口不允许各自拼装。这样预览才真的能替代一次写入后才知道结果。会话开关只描述计划实际发射的那几条记录，所以预览里看到的权限与团队状态就是写入后克隆里的状态。
 
 ## 2. 文件
 
@@ -33,6 +34,11 @@
 [model/selection]          log-only, 最新有效选择
 [agent-preset/selected]    log-only, 最新有效预设
 [working-directory/change] log-only, 最新有效 cwd
+[permission/preset]        log-only, 最新记录的权限预设身份
+[sandbox/mode]             log-only, 最新记录的 sandbox 模式
+[approval/policy]          log-only, 最新记录的审批策略
+[team/mode]                log-only, 源记录过的团队协作开关（如有）
+[plan/mode]                log-only, 源记录过的计划模式开关（如有）
 turn/start {turn:1}
   step/start {turn:1, step:1}
     system/message   append, 保护头（源没有 system 节点时插入空 system）
@@ -81,6 +87,10 @@ turn/end {kind:'completed'}
 - 被 compaction 遮蔽的 developer message 不进入目标。若它属于更早的声明系列，后续 reset 已经清除其 update，折叠结果不受影响；若它仍属于当前系列（遮蔽后没有新请求重置系列），源与目标的折叠结果必然不同，因此明确拒绝 `UNSUPPORTED_TOOL_HISTORY`。
 - 若源在最后一个 header 之后还有 pending `model/selection`，一并复制，目标的 `next` 选择与源保持一致。
 - `agent-preset/selected` 与 `working-directory/change` 一并复制；header 的 `agentPreset` 取有效预设。
+- **会话级开关按“源日志的最后一条记录”复制，不按部署默认值补齐。** `permission/preset`、`sandbox/mode`、`approval/policy`、`team/mode`、`plan/mode` 各自折叠成目标的对应投影：权限预设与两个旋钮决定执行时的文件策略与审批策略，团队开关决定 `agentTeam`，计划模式决定下一轮是否带计划指引。做法与上面几项相同——取每类事件在源日志里的最后一条，按固定顺序在第一个可见 turn 之前 log-only 发射；源没记录过的类型就什么都不发，绝不凭部署默认值补一条。
+- 这些开关必须复制，因为**宿主不会替一个非 seeded 的新会话继承它们**：每个投影在日志里没有记录时返回“未设置”，消费方再退回组合默认值。宿主的 `permissionPresets.pinInitialPermission()` 只在“三类权限事实全缺且没有 seed 收尾”的全新会话上使用用户全局默认预设；会话一旦带上 `session/end-seed`（恢复、fork、克隆都是），它就走保留分支，缺失的旋钮用组合默认值填。克隆因此在没有这些记录时会静默变成部署默认权限与默认团队状态。
+- 这些开关**不读取宿主实时状态**，只复制源日志里的记录。克隆要延续的是源会话实际记录下来并按之运行的状态，而不是本次命令执行时刻的部署默认值；源若从未记录过某一项（例如团队协作只由启动默认开启，日志里没有 `team/mode`），目标同样不记录，行为与源保持一致。
+- 因为开关会进入计划事件，它们同时进入目标 id 指纹（见 §6）：改了权限预设或团队开关就是另一份克隆，不会复用到设置已过期的旧目标。
 - 不含 developer message 的源仍检查历史工具名都能在最新 header 的 `tools` 中找到；含 developer message 的源由折叠等价替代该检查，因为退役工具可能合法地只存在于更早的声明系列。
 - 不复制 `request/context`；它是路由元数据，恢复后由目标重新解析。
 
@@ -149,7 +159,8 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - 日志状态跟随可见节点：`image/offload` 物化为 `offloaded: true` 块且目标不再含决策事件、PTC 记录按根调用顺序与时间复制、根调用被遮蔽时记录既不复制也不校验、两种 `TOOL_NOT_STARTED` 修复（原样复制 / fork 身份重铸序号）都能通过 V4 关系校验
 - 工具增删：声明系列 header 复制与 `headerSeq` 重映射、`toolHistory()` 深等、只删除型消息不带 `headerSeq`、缺折叠历史拒绝、被遮蔽且已 reset 的旧系列仍可证、当前系列被遮蔽拒绝
 - 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突、PTC 与两种修复结果的落盘回读
-- 幂等指纹：同一表面上追加 `command/run`/`command/done` 后仍得到同一 id 与逐事件相同的计划，并且真实落盘时复用而不是新建；少一个 turn 的表面得到不同 id
+- 幂等指纹：同一表面上追加 `command/run`/`command/done` 后仍得到同一 id 与逐事件相同的计划，并且真实落盘时复用而不是新建；少一个 turn 的表面得到不同 id；**改了会话开关的表面同样得到不同 id**
+- 会话开关：权限预设、sandbox、审批、团队协作、计划模式都按 log-only 复制且 `surfaceOp` 为空，`plan.settings` 与记录一致；源没记录过任何开关时计划里一条也不多出；报告体在 preview 与 apply 里都带上这些开关行
 - 列表行：缓存冷块按 summary 键过滤后原样发布、缺失 title 不发布、发布抛错不影响克隆、缓存抛错降级为日志可证的单元格
 - 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
 - 命令路径：preview 不写盘、preview 与 apply 的报告体逐字相同（新建与复用两种预览都是）、preview 预告会复用仍不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
@@ -200,5 +211,5 @@ node -e "…evaluatePluginCompatibility…"
 ## 12. 后续扩展
 
 - **Web 操作入口**：把 `createSurfaceClone` / `attachExistingClone` 包进有会话访问校验的 Host 操作，前端只提交源 id、预览时的会话游标与操作 id；操作 id 可按源 cut 去重（当前目标 id 已按 cut 确定性生成）。
-- **更多 log-only 状态**：todo、goal、plan、子代理目录。复制前要逐个确认其事件不引用旧 seq，且目标投影不会因此矛盾。
+- **更多 log-only 状态**：todo、goal、子代理目录。复制前要逐个确认其事件不引用旧 seq，且目标投影不会因此矛盾；会话级开关（权限、团队、计划）已按“最后一条记录”的规则处理。
 - **当前系列内被遮蔽的工具增删**：需要一种不进入 surface 的 log-only 表示来携带 update，或者证明源的下一次请求也会走同样的 fallback。当前一律拒绝。

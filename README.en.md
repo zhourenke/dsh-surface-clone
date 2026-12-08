@@ -22,7 +22,7 @@ Open the session you want to continue. Wait for the current reply and tool calls
 /surface-clone preview
 ```
 
-`Preview only; nothing was written.` means the session passed the checks. It reports the same fields the command reports when it runs: the target session ID, the source session, the workspace, the working directory, the title, and the counts of turns, steps, tool calls, and tool results. If this cut already has a clone, the preview says the command will reuse it instead of creating one. A preview writes nothing.
+`Preview only; nothing was written.` means the session passed the checks. It reports the same fields the command reports when it runs: the target session ID, the source session, the workspace, the working directory, the title, the permission and team settings that would carry over, and the counts of turns, steps, tool calls, and tool results. If this cut already has a clone, the preview says the command will reuse it instead of creating one. A preview writes nothing.
 
 When you're ready, send this command on its own in the same session.
 
@@ -35,9 +35,9 @@ When you're ready, send this command on its own in the same session.
 ## What carries over
 
 - **History the model can still see.** The clone keeps tool results as they appear in the source session's model context. Offloaded images remain placeholders in that context.
-- **Working directory and model selection.** The clone keeps both from the source session. Attachments still point to the original files in the current DSH installation.
+- **Working directory, model selection, and session settings.** The clone keeps the source session's working directory and model selection, its permission preset together with the sandbox and approval policy that preset stands for, and whichever team-collaboration and plan-mode switches the source session recorded. A switch the source never recorded is not invented from a deployment default, so both sessions agree. Attachments still point to the original files in the current DSH installation.
 
-Use this to start a separate conversation in the same workspace. Keep the source session if you need earlier messages excluded by compaction, tool retry history, or the current task state. The source session's permissions, goals, and plans also stay with the source.
+Use this to start a separate conversation in the same workspace. Keep the source session if you need earlier messages excluded by compaction, tool retry history, or the current task state. The clone takes only the history it needs to continue and the session-level switches; goals, background jobs, and team tasks stay with the source.
 
 ## Troubleshooting
 
