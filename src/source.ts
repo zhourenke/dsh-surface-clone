@@ -94,6 +94,9 @@ export function assertSupportedSource(header: SessionHeader, events: readonly Se
       'The source session has no working directory, so the clone could not be attached to a workspace.',
     )
   }
+  const developerMessages = events.filter(
+    (event) => event.type === 'developer/message' && event.ignorable !== true,
+  ).length
   for (const event of events) {
     // Plugin event types may not be present in this package's compile-time
     // SessionEventMap, so compare the durable type string, not the union.
@@ -122,7 +125,7 @@ export function assertSupportedSource(header: SessionHeader, events: readonly Se
     if (type === 'developer/message' && event.ignorable !== true) {
       throw new SurfaceCloneError(
         'UNSUPPORTED_DEVELOPER_MESSAGE',
-        'This session carries developer tool-addition/removal messages. Their historical request headers are not remapped by this release.',
+        `This session carries ${developerMessages} model-visible developer tool-change message(s). Their tool-addition blocks are bound to historical request headers, while this release emits a single current header; dropping them would silently change the tool catalog the model sees, so strict mode refuses instead of producing a subtly different session.`,
       )
     }
   }
@@ -227,6 +230,14 @@ export function effectiveState(events: readonly SessionEvent[]): EffectiveState 
 export function cloneTargetId(sourceId: SessionIdType, events: readonly SessionEvent[]): SessionIdType {
   const last = events[events.length - 1]
   const fingerprint = `dsh-surface-clone:v1:${String(sourceId)}:${events.length}:${last?.time ?? 0}`
-  const digest = createHash('sha256').update(fingerprint).digest('hex')
-  return SessionId(`session-clone-${digest.slice(0, 32)}`)
+  const digest = createHash('sha256').update(fingerprint).digest()
+  // Shape the deterministic digest as a UUID v4 so the target id matches the
+  // native `session-<uuid>` convention. The bytes are not random: the same cut
+  // must keep producing the same id for retry reuse.
+  const bytes = Buffer.from(digest.subarray(0, 16))
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = bytes.toString('hex')
+  const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+  return SessionId(`session-${uuid}`)
 }

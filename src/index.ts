@@ -146,6 +146,10 @@ export function apply(ctx: Context): void {
       name: COMMAND_NAME,
       description:
         'Rebuild the current model-visible surface as a new session without a model call, keeping native tool pairing and full visible tool output',
+      // The composer only claims an argued slash line when the host command
+      // advertises free-form input. Without this hint `/surface-clone preview`
+      // is sent to the model as plain text.
+      input: { hint: '[preview|apply|attach <session-id>]' },
       handler: (invocation) => execute(ctx, invocation),
     }),
   )

@@ -14,6 +14,7 @@ import {
   SessionSeq,
   deriveEventMessage,
   foldSurface,
+  isSurfaceEvent,
 } from '@deepseek-ai/dsh-session'
 import type { Message, MessageId, SystemMessage } from '@deepseek-ai/dsh-llm'
 import type {
@@ -161,6 +162,26 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     if (message !== null) sourceMessages.push(message)
   }
 
+  // The source turn/step a surface node originally belonged to. User messages
+  // carry no turn/step fields of their own, so they inherit the enclosing
+  // source position. Preserving this grouping keeps the clone's turn count and
+  // step boundaries aligned with the source instead of opening a new turn at
+  // every mid-turn user message.
+  const sourcePositions = new Map<number, { turn: number; step: number }>()
+  let positionTurn = 0
+  let positionStep = 0
+  for (const event of input.sourceEvents) {
+    if (event.type === 'turn/start') {
+      positionTurn = event.data.turn
+      positionStep = 0
+    } else if (event.type === 'step/start') {
+      positionStep = event.data.step
+    }
+    if (isSurfaceEvent(event)) {
+      sourcePositions.set(event.seq, { turn: positionTurn, step: positionStep })
+    }
+  }
+
   const calls = new Map<string, SessionEvent<'tool/call'>>()
   for (const event of input.sourceEvents) {
     if (event.type !== 'tool/call') continue
@@ -223,25 +244,28 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   let step = 0
   let turnOpen = false
   let stepOpen = false
-  let assistantInStep = false
+  let sourceTurn: number | undefined
+  let sourceStep: number | undefined
   let synthesized = 0
   const pending = new Map<string, { name: string; arguments: string }>()
 
-  const openTurn = (): void => {
+  const openTurn = (atSourceTurn: number): void => {
     if (turnOpen) return
     turn += 1
     step = 0
+    sourceTurn = atSourceTurn
+    sourceStep = undefined
     push('turn/start', { turn })
     turnOpen = true
     synthesized += 1
   }
-  const openStep = (): void => {
+  const openStep = (atSourceStep: number): void => {
     if (stepOpen) return
-    openTurn()
+    openTurn(sourceTurn ?? 1)
     step += 1
+    sourceStep = atSourceStep
     push('step/start', { turn, step })
     stepOpen = true
-    assistantInStep = false
     synthesized += 1
   }
   const closeStep = (): void => {
@@ -255,7 +279,6 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     }
     push('step/end', { turn, step })
     stepOpen = false
-    assistantInStep = false
     synthesized += 1
   }
   const closeTurn = (): void => {
@@ -265,9 +288,13 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     turnOpen = false
     synthesized += 1
   }
-  const advanceStep = (): void => {
-    if (stepOpen) closeStep()
-    openStep()
+  const syncPosition = (position: { readonly turn: number; readonly step: number } | undefined): void => {
+    const nextTurn = position !== undefined && position.turn > 0 ? position.turn : (sourceTurn ?? 1)
+    const nextStep = position !== undefined && position.step > 0 ? position.step : (sourceStep ?? 1)
+    if (turnOpen && nextTurn !== sourceTurn) closeTurn()
+    if (!turnOpen) openTurn(nextTurn)
+    if (stepOpen && nextStep !== sourceStep) closeStep()
+    if (!stepOpen) openStep(nextStep)
   }
 
   // Effective log-only state first: it seeds the target projections before the
@@ -284,8 +311,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
 
   const first = nodeEvents[0]
   if (first === undefined || first.type !== 'system/message') {
-    openTurn()
-    openStep()
+    syncPosition(undefined)
     pushSurface('system/message', { turn, step, message: emptySystemMessage(input.targetId) })
     synthesized += 1
   }
@@ -311,8 +337,12 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     const derived = messageAt(event)
     switch (event.type) {
       case 'system/message': {
-        openTurn()
-        openStep()
+        // The projected system head may come from a later source turn (for
+        // example when a compaction checkpoint replaced the prompt). It is the
+        // clone's first node, so it must anchor turn 1 rather than drag the
+        // turn counter forward and make the older user nodes look like a
+        // backward jump.
+        syncPosition(event === first ? { turn: 1, step: 1 } : sourcePositions.get(event.seq))
         let systemMessage = event.data.message
         if (derived !== null) {
           if (derived.role !== 'system') {
@@ -332,9 +362,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
         if (derived !== null && derived.role !== 'user') {
           throw new SurfaceCloneError('UNSUPPORTED_SURFACE_EVENT', 'A user surface node derived a non-user message.')
         }
-        if (assistantInStep) closeTurn()
-        openTurn()
-        openStep()
+        syncPosition(sourcePositions.get(event.seq))
         const message = cloneJson(derived ?? event.data)
         pushSurface('user/message', message)
         copied.add(event.seq)
@@ -355,9 +383,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
             )
           }
         }
-        if (assistantInStep) advanceStep()
-        openTurn()
-        openStep()
+        syncPosition(sourcePositions.get(event.seq))
         emitRequestHeader()
         const message = cloneJson(derived ?? event.data.message)
         pushSurface('assistant/message', {
@@ -367,7 +393,6 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
           message,
         })
         copied.add(event.seq)
-        assistantInStep = true
         for (const block of message.content) {
           if (block.type !== 'tool-call') continue
           const call = calls.get(block.id)

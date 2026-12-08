@@ -20,6 +20,7 @@ import {
   apply,
   assertAttachments,
   attachExistingClone,
+  cloneTargetId,
   createSurfaceClone,
   inject,
   name,
@@ -610,7 +611,7 @@ test('a failed workspace attach leaves one stored target and a retry attaches it
     }
     assert.ok(failure instanceof SurfaceCloneError)
     assert.equal(failure.code, 'ATTACH_FAILED')
-    assert.match(failure.message, /attach session-clone-/)
+    assert.match(failure.message, /attach session-/)
     const listed = await persistence.list()
     assert.equal(listed.length, 1)
     const storedId = listed[0].header.id
@@ -720,6 +721,7 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     assert.equal(registered.length, 1)
     assert.equal(registered[0].name, 'surface-clone')
     assert.equal(registered[0].definitionId, '@zhourenke/dsh-surface-clone')
+    assert.match(registered[0].input.hint, /preview/)
 
     const signal = new AbortController().signal
     const invocation = (rawInput, status = 'idle', inbox = { nextTurn: [], nextStep: [] }) => ({
@@ -748,7 +750,7 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
 
     const created = await registered[0].handler(invocation(''))
     assert.equal(created.kind, 'success')
-    assert.match(created.text, /^Created session-clone-/)
+    assert.match(created.text, /^Created session-[0-9a-f]{8}-/)
     assert.equal((await persistence.list()).length, before + 1)
 
     const reused = await registered[0].handler(invocation('apply'))
@@ -759,7 +761,7 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     const targetId = (await import('../lib/index.js')).cloneTargetId(source.id, source.events)
     const attach = await registered[0].handler(invocation(`attach ${String(targetId)}`))
     assert.equal(attach.kind, 'success')
-    assert.match(attach.text, /^Attached session-clone-/)
+    assert.match(attach.text, /^Attached session-[0-9a-f]{8}-/)
     assert.ok(attached.includes(targetId))
 
     const busy = await registered[0].handler(invocation('', 'running'))
@@ -790,4 +792,61 @@ test('planning is deterministic for one cut and changes with the cut', () => {
     second.events.map((event) => ({ type: event.type, data: event.data })),
   )
   assert.deepEqual(foldSurface(first.events, []).nodes.length, foldSurface(second.events, []).nodes.length)
+})
+
+test('target ids use the native session UUID shape and stay deterministic per cut', () => {
+  const source = basicSource('session-id-shape')
+  const id = String(cloneTargetId(source.id, source.events))
+  assert.match(id, /^session-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u)
+  assert.equal(String(cloneTargetId(source.id, source.events)), id)
+  const shorter = String(cloneTargetId(source.id, source.events.slice(0, -1)))
+  assert.match(shorter, /^session-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u)
+  assert.notEqual(shorter, id)
+})
+
+test('the clone keeps one source turn across mid-turn user messages', () => {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT1, stream: [] }, { surfaceOp: 'append' })
+  f.add('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'read', arguments: '{"path":"a.txt"}' })
+  f.add('tool/result', { turn: 1, step: 1, message: TOOL_RESULT }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('step/start', { turn: 1, step: 2 })
+  f.add('user/message', USER2, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 1, step: 2, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 2 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const header = f.header('session-turn-grouping')
+  const source = {
+    id: header.id,
+    header,
+    events: f.events,
+    messages: Session.create(header.id, f.events, header).deriveMessages(),
+  }
+  const plan = planOf(source, 'session-turn-grouping-target')
+  preflightPlan(plan)
+
+  assert.equal(plan.events.filter((event) => event.type === 'turn/start').length, 1)
+  assert.equal(plan.events.filter((event) => event.type === 'step/start').length, 2)
+  const secondUser = plan.events.find(
+    (event) =>
+      event.type === 'user/message' &&
+      event.data.content.some((block) => block.type === 'text' && block.text === 'second request'),
+  )
+  const step2Start = plan.events.findIndex(
+    (event) => event.type === 'step/start' && event.data.step === 2,
+  )
+  const step2End = plan.events.findIndex(
+    (event) => event.type === 'step/end' && event.data.step === 2,
+  )
+  const secondUserIndex = plan.events.indexOf(secondUser)
+  assert.ok(step2Start >= 0 && step2End > step2Start)
+  assert.ok(secondUserIndex > step2Start && secondUserIndex < step2End)
 })
