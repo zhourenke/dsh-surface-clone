@@ -50,7 +50,8 @@ turn/end {kind:'completed'}
 
 - `system` 必须是第一个 surface 节点；否则先插一条空 system 保护头。空 system 不产生模型消息。
 - 每个 surface 节点按源日志中它所在位置解出源 turn/step：`turn/start` 切换 turn，`step/start` 切换 step。源 turn 变化时关闭当前 step/turn 并开新 turn；仅 step 变化时在同一 turn 内关闭旧 step、开新 step。因此回合中途注入的 user 消息不会另起 turn。
-- 投影后的 system 头可能来自较晚的源 turn（例如 compaction 替换了 prompt）。它作为目标的第一个节点固定锚定 turn 1/step 1，避免把后续较早的 user 节点误判为回退。
+- 投影后的 system 头可能来自较晚的源 turn（例如 compaction 替换了 prompt）。它不是自己的一轮：对话视图不为 system prompt 渲染消息，只装着头的一轮会显示成一个空的“已完成”轮次。规划器因此把头皮缓冲到第一个有可见内容的 step，在那个 step 打开后先发射头、再发射该节点。源只有 system 节点时，收尾阶段补一个合法轮次来放它。保护和头的投影消息在缓冲时算出，`copied` 计数在真正发射时记账。
+- 事件时间沿用源事件的时间，`turn/start` 与 `step/start` 取该 step 在源里的起始时间；synthesized 事件取它所包围节点的时间。这样轮次时长、模型用时、工具用时、TTFT、吞吐都由真实时间算出。replacement 会让 surface 顺序与日志时间顺序不一致（检查点可能晚于它后面的保留节点），克隆不重排也不夹逼这些时间：宿主统计折叠对每个区间都有非负保护，而行序始终由 `seq` 决定。
 - 多条连续 user、或 assistant 之后仍在同一源 step 的 user，都留在当前 step。
 - assistant 的 `tool-call` block 按内容顺序查找源 `tool/call`，校验 `name` 与 `arguments` 完全一致后重发射；`tool/result` 按 surface 顺序发射，确保并行工具的结果顺序与源一致。
 - step 关闭前所有 call 必须已经 resolve；否则 `TOOL_CALL_UNRESOLVED`。
@@ -128,9 +129,10 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 `pnpm test` 先构建再跑全部用例。覆盖：
 
 - 模块契约：`name` / `inject` / `apply` / 命令注册
-- 普通多轮：surface 顺序、角色、来源、工具配对、大结果字节
+- 普通多轮：surface 顺序、角色、来源、工具配对、大结果字节、源时间戳保留、空轮次不产生
 - 无 system 头的空保护头
 - 标准 compaction replacement：检查点位置、shadowed 历史不进入目标
+- 较晚 turn 的 system 头：与第一个内容 step 合流，不留下只有 system 的轮次
 - tool-result replacement：当前可见内容而非旧版本
 - 危险边界：开放 step、开放 turn、开放 compaction、缺 call、缺 result、call 参数不匹配、子代理、image offload、历史工具定义缺失、附件缺失、busy/inbox 非空
 - 工具增删：声明系列 header 复制与 `headerSeq` 重映射、`toolHistory()` 深等、只删除型消息不带 `headerSeq`、缺折叠历史拒绝、被遮蔽且已 reset 的旧系列仍可证、当前系列被遮蔽拒绝
