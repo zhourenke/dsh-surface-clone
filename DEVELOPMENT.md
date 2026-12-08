@@ -127,7 +127,19 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - 固定模型/预设/工具/运行时输入下，源与目标的下一条相同 prompt 的有效 provider 请求等价
 - 真实 provider 路由可用性（源模型必须仍在目标部署中）
 
-## 10. 提交前检查
+## 10. 已实测的真实日志
+
+除合成用例外，用本机 `~/.dsh/sessions` 中的真实 V4 日志（先 zstd 解压）跑过：
+
+| 日志 | 源事件 | surface 节点 | 工具调用/结果 | 结果 |
+|---|---:|---:|---:|---|
+| 普通多轮（无 compaction） | 286 | 103 | 56 / 56（584,021 字节） | `plan` 消息深等、V4 preflight 通过、真实 JSONL 写盘 + 冷读消息深等 |
+| 含标准 compaction | 534 | 78 | 36 / 36（37,724 字节） | 1 个 checkpoint 保留、消息深等、V4 preflight 通过、真实 JSONL 写盘 + 冷读消息深等 |
+| 含动态工具增删的长会话 | 6,054 | 340 | — | 按设计拒绝：`UNSUPPORTED_DEVELOPER_MESSAGE` |
+
+真实日志测试脚本不进入仓库（依赖本机 session 路径）；可重复的合成用例在 `test/surface-clone.test.mjs`。
+
+## 11. 提交前检查
 
 ```powershell
 pnpm install --no-frozen-lockfile
@@ -150,7 +162,7 @@ node -e "…readPluginMeta…"
 node -e "…evaluatePluginCompatibility…"
 ```
 
-## 11. 后续扩展
+## 12. 后续扩展
 
 - **Web 操作入口**：把 `createSurfaceClone` / `attachExistingClone` 包进有会话访问校验的 Host 操作，前端只提交源 id、预览时的会话游标与操作 id；操作 id 可按源 cut 去重（当前目标 id 已按 cut 确定性生成）。
 - **更多 log-only 状态**：todo、goal、plan、子代理目录、标题。复制前要逐个确认其事件不引用旧 seq，且目标投影不会因此矛盾。

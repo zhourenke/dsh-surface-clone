@@ -42,7 +42,7 @@ dsh plugin --profile web add "link:<本仓库路径>"
 dsh plugin --profile web remove @zhourenke/dsh-surface-clone
 ```
 
-手工连接点安装的卸载方式：删除 `~/.dsh/profiles/web/node_modules/@zhourenke/dsh-surface-clone` 连接点，从该 profile 的 `dsh.profile.bundles` 里摘掉包名，然后手动重启。
+`link:` 安装的卸载可能留下孤立的连接点；确认 `~/.dsh/profiles/web/node_modules/@zhourenke/dsh-surface-clone` 已经不在，若仍在则手动删除。手工连接点安装的卸载方式：删除该连接点，从 profile 的 `dsh.profile.bundles` 里摘掉包名，然后手动重启。
 
 ## 用法
 
@@ -89,6 +89,7 @@ Created session-clone-… in workspace "CreatePlugin": 12 visible node(s) -> 18 
 - 目标恢复后的第一次请求会重新装配 system prompt 和工具表；动态上下文、时间、插件注入与源会话可能不同，因此不能保证首请求逐字节相同，也不能保证 provider 缓存命中。
 - 源会话使用的 provider/model 必须仍然可用；目标按源 header 记录的模型路由继续。
 - 首版只支持当前已打开、空闲、已闭合的普通 V4 会话；崩溃后带未闭合 turn 的日志需要先让宿主恢复收尾。
+- 长会话里由 MCP/工具集切换产生的 `developer/message`（工具增删）会让该会话被拒绝；首版不重映射历史工具增删。
 - 同一源 cut 固定映射到一个目标 id；如果确实需要同一 cut 的第二份副本，请先让源日志增长（例如追加一条消息）再执行。
 
 ## 验证
