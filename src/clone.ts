@@ -23,9 +23,21 @@ import { cloneTargetId } from './source.js'
 import type { ToolHistorySnapshot } from './source.js'
 import { chooseCloneTitle, sourceTitleOf } from './title.js'
 
+/** One cold projection block: the cache's own watermark and whole wire values. */
+export interface ColdProjectionLike {
+  /** Seq of the last event the values reflect, in the cache's sequence space. */
+  readonly asOfSeq: number
+  /** Whole client values by registered projection key. */
+  readonly values: Readonly<Record<string, unknown>>
+}
+
 /** The narrow projection-cache face used after a successful write. */
 export interface ProjectionCacheLike {
-  coldSnapshot(meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): unknown
+  coldSnapshot(
+    meta: SessionHeader,
+    inheritedEventCount: SessionLogOffset,
+    events: readonly SessionEvent[],
+  ): ColdProjectionLike
 }
 
 /** The narrow workspace-registry face used for attachment. */
@@ -51,7 +63,11 @@ export interface CloneDependencies {
   /** Optional persisted-projection cache. */
   readonly projectionCache?: ProjectionCacheLike
   /** Publish a durable session to the current session list after workspace attachment. */
-  readonly publishSession?: (header: SessionHeader, events: readonly SessionEvent[]) => void
+  readonly publishSession?: (
+    header: SessionHeader,
+    events: readonly SessionEvent[],
+    projections: ColdProjectionLike | undefined,
+  ) => void
   /** Optional attachment store used to verify visible attachment references. */
   readonly attachments?: AttachmentCheckerLike
   /** Optional durable-title reader used to choose the next fork sequence. */
@@ -151,6 +167,32 @@ async function findWorkspace(
 }
 
 /**
+ * Cold-read the stored log through the projection cache.
+ *
+ * The returned block is the same fold the session list performs for a cold row,
+ * so publishing it verbatim keeps the announced row and the durable cache row
+ * identical. A missing cache or a failed fold only costs the projection column.
+ * @param dependencies - host services.
+ * @param stored - stored target header, inherited cut, and complete log.
+ * @returns the cold block, or undefined when the cache cannot serve it.
+ */
+function coldProjectionOf(
+  dependencies: CloneDependencies,
+  stored: StoredClone,
+): ColdProjectionLike | undefined {
+  try {
+    return dependencies.projectionCache?.coldSnapshot(
+      stored.header,
+      SessionLogOffset(stored.inheritedEventCount),
+      stored.events,
+    )
+  } catch (error) {
+    dependencies.logger?.warn(`surface-clone: projection cache checkpoint failed: ${errorText(error)}`)
+    return undefined
+  }
+}
+
+/**
  * Attach one stored target, naming the target id on failure so the caller can
  * retry attachment without creating a second session.
  */
@@ -169,7 +211,17 @@ async function attachTarget(
       { cause: error },
     )
   }
-  dependencies.publishSession?.(header, events)
+  const projections = coldProjectionOf(dependencies, stored)
+  // Announcing the row is best-effort. The session is already durable and
+  // attached, so a failing publisher must not turn a finished clone into a
+  // reported failure whose retry looks like a duplicate.
+  try {
+    dependencies.publishSession?.(header, events, projections)
+  } catch (error) {
+    dependencies.logger?.warn(
+      `surface-clone: session ${String(header.id)} is attached but was not published to the session list: ${errorText(error)}`,
+    )
+  }
 }
 
 /** Reuse one already-stored target after proving its prefix is this exact clone. */
@@ -321,11 +373,6 @@ export async function createSurfaceClone(
   }
   verifyStoredClone(plan, stored.header, stored.events, stored.inheritedEventCount)
 
-  try {
-    dependencies.projectionCache?.coldSnapshot(stored.header, SessionLogOffset(0), stored.events)
-  } catch (error) {
-    dependencies.logger?.warn(`surface-clone: projection cache checkpoint failed: ${errorText(error)}`)
-  }
   await attachTarget(dependencies, stored, workspace)
   return {
     id: targetId,

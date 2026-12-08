@@ -14,9 +14,16 @@ import type { Workspace } from '@deepseek-ai/dsh-workspace';
 import type { AttachmentCheckerLike } from './attachments.js';
 import type { CloneStats } from './plan.js';
 import type { ToolHistorySnapshot } from './source.js';
+/** One cold projection block: the cache's own watermark and whole wire values. */
+export interface ColdProjectionLike {
+    /** Seq of the last event the values reflect, in the cache's sequence space. */
+    readonly asOfSeq: number;
+    /** Whole client values by registered projection key. */
+    readonly values: Readonly<Record<string, unknown>>;
+}
 /** The narrow projection-cache face used after a successful write. */
 export interface ProjectionCacheLike {
-    coldSnapshot(meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): unknown;
+    coldSnapshot(meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): ColdProjectionLike;
 }
 /** The narrow workspace-registry face used for attachment. */
 export interface WorkspaceRegistryLike {
@@ -39,7 +46,7 @@ export interface CloneDependencies {
     /** Optional persisted-projection cache. */
     readonly projectionCache?: ProjectionCacheLike;
     /** Publish a durable session to the current session list after workspace attachment. */
-    readonly publishSession?: (header: SessionHeader, events: readonly SessionEvent[]) => void;
+    readonly publishSession?: (header: SessionHeader, events: readonly SessionEvent[], projections: ColdProjectionLike | undefined) => void;
     /** Optional attachment store used to verify visible attachment references. */
     readonly attachments?: AttachmentCheckerLike;
     /** Optional durable-title reader used to choose the next fork sequence. */

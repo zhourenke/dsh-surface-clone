@@ -16,7 +16,7 @@ export type { SurfaceCloneErrorCode } from './errors.js';
 export { assertAttachments } from './attachments.js';
 export type { AttachmentCheckerLike } from './attachments.js';
 export { attachExistingClone, createSurfaceClone } from './clone.js';
-export type { CloneDependencies, CloneRequest, CloneResult, ProjectionCacheLike, WorkspaceRegistryLike } from './clone.js';
+export type { ColdProjectionLike, CloneDependencies, CloneRequest, CloneResult, ProjectionCacheLike, WorkspaceRegistryLike, } from './clone.js';
 export { planSurfaceClone } from './plan.js';
 export type { ClonePlan, CloneStats, PlanInput } from './plan.js';
 export { preflightPlan, verifyStoredClone } from './preflight.js';

@@ -1052,6 +1052,9 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     assert.equal(published.length, 3)
     const stored = await readBack(persistence, targetId)
     assert.ok(stored.header.createdAt >= start)
+    // Without a projection cache the row carries only facts the log proves: the
+    // list metadata. An absent title stays unknown instead of being announced
+    // as a null cell.
     assert.deepEqual(published[0], {
       sessionId: targetId,
       cwd: CWD,
@@ -1064,7 +1067,6 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
         kind: 'cached',
         asOfSeq: stored.events.at(-1).seq,
         values: {
-          title: null,
           sessionListMetadata: {
             blank: false,
             lastPromptAt: stored.events.findLast((event) => event.type === 'user/message').time,
@@ -1106,6 +1108,192 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(forwarded.length, 2)
     assert.equal(forwarded[1].content[0].text, '/surface-clone preview 确实可用的文字不能丢')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the published row is the cache block, filtered to the summary keys', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-publish-block-'))
+  try {
+    const source = basicSource('session-publish-block')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry } = workspaceFor(source.id)
+    const registered = []
+    const published = []
+    const events = new Context()
+    events.on('api-session/added', (summary) => { published.push(summary) })
+    // Two publications: the create and an explicit attach. The second block
+    // omits the title cell, which must stay unknown instead of becoming null.
+    const promptAt = Date.now() + 60_000
+    const blocks = [
+      {
+        asOfSeq: 4321,
+        values: {
+          title: '来自缓存 (1)',
+          sessionListMetadata: { blank: false, lastPromptAt: promptAt },
+          todos: [{ id: 'todo-1' }],
+        },
+      },
+      {
+        asOfSeq: 4322,
+        values: { sessionListMetadata: { blank: false, lastPromptAt: promptAt } },
+      },
+    ]
+    const coldReads = []
+    const fakeCtx = {
+      commands: { register(definition) { registered.push(definition); return () => {} } },
+      sessions: { messageProjections: [], get() { return undefined } },
+      emit: events.emit.bind(events),
+      sessionPersistence: persistence,
+      workspaceRegistry: registry,
+      logger: { warn() {}, error() {} },
+      effect(callback) { callback() },
+      get(name) {
+        if (name === 'sessionProjections') {
+          return { summaryKeys: () => new Set(['title', 'sessionListMetadata']) }
+        }
+        if (name === 'sessionProjectionCache') {
+          return {
+            coldSnapshot(header, inheritedEventCount, stored) {
+              coldReads.push({ header, inheritedEventCount, events: stored })
+              return blocks[coldReads.length - 1]
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    apply(fakeCtx)
+    const invocation = (rawInput) => ({
+      commandId: 'command-1',
+      agent: {
+        status: 'idle',
+        inbox: { nextTurn: [], nextStep: [] },
+        session: {
+          id: source.id,
+          header: source.header,
+          seq: source.events.length,
+          snapshotEvents: () => source.events,
+          deriveMessages: () => source.messages,
+        },
+      },
+      rawInput,
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+
+    const created = await registered[0].handler(invocation(''))
+    assert.equal(created.kind, 'success')
+    assert.equal(coldReads.length, 1)
+    assert.equal(coldReads[0].inheritedEventCount, 0)
+    assert.equal(String(coldReads[0].header.id), String(cloneTargetId(source.id, source.events)))
+
+    const targetId = String(cloneTargetId(source.id, source.events))
+    const stored = await readBack(persistence, targetId)
+    assert.equal(coldReads[0].events.length, stored.events.length)
+    assert.deepEqual(published[0].projections, {
+      kind: 'cached',
+      asOfSeq: 4321,
+      values: {
+        title: '来自缓存 (1)',
+        sessionListMetadata: { blank: false, lastPromptAt: promptAt },
+      },
+    })
+    assert.equal(published[0].updatedAt, promptAt)
+    assert.equal(published[0].blank, false)
+
+    const attached = await registered[0].handler(invocation(`attach ${targetId}`))
+    assert.equal(attached.kind, 'success')
+    assert.equal(coldReads.length, 2)
+    assert.deepEqual(published[1].projections, {
+      kind: 'cached',
+      asOfSeq: 4322,
+      values: { sessionListMetadata: { blank: false, lastPromptAt: promptAt } },
+    })
+    assert.equal(published[1].updatedAt, promptAt)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a failing session-list publisher leaves the clone usable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-publish-throws-'))
+  try {
+    const source = basicSource('session-publish-throws')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry, attached } = workspaceFor(source.id)
+    const warnings = []
+    const result = await createSurfaceClone(
+      {
+        persistence,
+        workspaceRegistry: registry,
+        projections: [],
+        publishSession() {
+          throw new Error('simulated publisher failure')
+        },
+        logger: { warn(message) { warnings.push(message) } },
+      },
+      {
+        sourceId: source.id,
+        sourceHeader: source.header,
+        sourceEvents: source.events,
+        sourceMessages: source.messages,
+        now: 1_700_000_800_000,
+      },
+    )
+
+    assert.equal(result.reused, false)
+    assert.ok(attached.includes(result.id))
+    assert.equal((await persistence.list()).length, 1)
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /is attached but was not published/)
+    assert.ok(warnings[0].includes(String(result.id)))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a failing projection cache still publishes log-derived cells', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-cache-throws-'))
+  try {
+    const source = basicSource('session-cache-throws')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry } = workspaceFor(source.id)
+    const warnings = []
+    const publications = []
+    const result = await createSurfaceClone(
+      {
+        persistence,
+        workspaceRegistry: registry,
+        projections: [],
+        projectionCache: {
+          coldSnapshot() {
+            throw new Error('simulated cache failure')
+          },
+        },
+        publishSession(header, events, projections) {
+          publications.push({ header, events, projections })
+        },
+        logger: { warn(message) { warnings.push(message) } },
+      },
+      {
+        sourceId: source.id,
+        sourceHeader: source.header,
+        sourceEvents: source.events,
+        sourceMessages: source.messages,
+        now: 1_700_000_900_000,
+      },
+    )
+
+    assert.equal(publications.length, 1)
+    assert.equal(publications[0].projections, undefined)
+    assert.equal(publications[0].events.length, result.stats.outputEventCount)
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /projection cache checkpoint failed/)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

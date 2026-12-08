@@ -23,7 +23,7 @@ import type {} from '@deepseek-ai/dsh-workspace'
 import { assertAttachments } from './attachments.js'
 import type { AttachmentCheckerLike } from './attachments.js'
 import { attachExistingClone, createSurfaceClone } from './clone.js'
-import type { CloneDependencies, ProjectionCacheLike } from './clone.js'
+import type { ColdProjectionLike, CloneDependencies, ProjectionCacheLike } from './clone.js'
 import { SurfaceCloneError, errorText } from './errors.js'
 import {
   USAGE,
@@ -46,7 +46,14 @@ export type { SurfaceCloneErrorCode } from './errors.js'
 export { assertAttachments } from './attachments.js'
 export type { AttachmentCheckerLike } from './attachments.js'
 export { attachExistingClone, createSurfaceClone } from './clone.js'
-export type { CloneDependencies, CloneRequest, CloneResult, ProjectionCacheLike, WorkspaceRegistryLike } from './clone.js'
+export type {
+  ColdProjectionLike,
+  CloneDependencies,
+  CloneRequest,
+  CloneResult,
+  ProjectionCacheLike,
+  WorkspaceRegistryLike,
+} from './clone.js'
 export { planSurfaceClone } from './plan.js'
 export type { ClonePlan, CloneStats, PlanInput } from './plan.js'
 export { preflightPlan, verifyStoredClone } from './preflight.js'
@@ -71,6 +78,61 @@ interface ProjectionCacheTitleFace {
     meta: SessionHeader,
     keys?: readonly string[],
   ): { values: { title?: unknown } } | undefined
+}
+
+/** The registry's summary key set: units that opt out of list rows are absent. */
+interface SummaryKeysFace {
+  summaryKeys(): ReadonlySet<string>
+}
+
+/** Blankness and last-prompt recency for one Session log. */
+interface ListMetadata {
+  readonly blank: boolean
+  readonly lastPromptAt: number | null
+}
+
+/**
+ * Fold the list metadata from a complete session log.
+ * @param events - the stored target log in seq order.
+ * @returns whether the log holds no turn, and the latest human prompt time.
+ */
+function listMetadataOf(events: readonly SessionEvent[]): ListMetadata {
+  let blank = true
+  let lastPromptAt: number | null = null
+  for (const event of events) {
+    if (event.type === 'turn/start') blank = false
+    if (event.type === 'user/message' && event.data.source.kind === 'user') lastPromptAt = event.time
+  }
+  return { blank, lastPromptAt }
+}
+
+/**
+ * Read the list metadata the projection block carries.
+ * @param values - client values served by the cache, or undefined.
+ * @returns the metadata, or undefined when the block does not carry a valid one.
+ */
+function metadataOf(values: Readonly<Record<string, unknown>> | undefined): ListMetadata | undefined {
+  const metadata = values?.sessionListMetadata as { blank?: unknown; lastPromptAt?: unknown } | undefined
+  if (typeof metadata?.blank !== 'boolean') return undefined
+  if (metadata.lastPromptAt !== null && typeof metadata.lastPromptAt !== 'number') return undefined
+  return { blank: metadata.blank, lastPromptAt: metadata.lastPromptAt }
+}
+
+/**
+ * Keep only the values a list row is allowed to carry.
+ * @param values - every client value the cache served for this log.
+ * @param keys - the registry's summary key set.
+ * @returns the served subset, or undefined when none of the keys is served.
+ */
+function pickSummaryValues(
+  values: Readonly<Record<string, unknown>>,
+  keys: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  const picked: Record<string, unknown> = {}
+  for (const key of keys) {
+    if (Object.hasOwn(values, key)) picked[key] = values[key]
+  }
+  return Object.keys(picked).length === 0 ? undefined : picked
 }
 
 /**
@@ -101,31 +163,43 @@ async function collectTakenTitles(ctx: Context, signal?: AbortSignal): Promise<r
 }
 
 /** Publish the cold row through the Web session controller's existing event. */
-function publishSession(ctx: Context, header: SessionHeader, events: readonly SessionEvent[]): void {
+function publishSession(
+  ctx: Context,
+  header: SessionHeader,
+  events: readonly SessionEvent[],
+  block: ColdProjectionLike | undefined,
+): void {
   // Live sessions already have their own publisher, including running state.
   if (ctx.sessions.get(header.id) !== undefined) return
 
-  let blank = true
-  let lastPromptAt: number | null = null
-  for (const event of events) {
-    if (event.type === 'turn/start') blank = false
-    if (event.type === 'user/message' && event.data.source.kind === 'user') lastPromptAt = event.time
-  }
+  // The cache block is the list's own cold view of this log, so its values and
+  // watermark are announced unchanged. A block that is missing, or whose keys
+  // the summary set does not recognise, degrades to what this log proves.
+  const keys = (ctx.get('sessionProjections') as SummaryKeysFace | undefined)?.summaryKeys()
+  const served = block === undefined || keys === undefined ? undefined : pickSummaryValues(block.values, keys)
+  const metadata = metadataOf(served) ?? listMetadataOf(events)
+  const title = served === undefined ? sourceTitleOf(events) : undefined
+  const projections = served === undefined || block === undefined
+    ? {
+        kind: 'cached' as const,
+        asOfSeq: events.at(-1)?.seq ?? -1,
+        values: {
+          sessionListMetadata: metadata,
+          ...(title === undefined ? {} : { title }),
+        },
+      }
+    : { kind: 'cached' as const, asOfSeq: block.asOfSeq, values: served }
   const summary = {
     sessionId: header.id,
     ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
-    updatedAt: Math.max(header.createdAt, lastPromptAt ?? 0),
+    updatedAt: Math.max(header.createdAt, metadata.lastPromptAt ?? 0),
     agentAvailable: false,
     formatStatus: 'current' as const,
     running: false,
-    blank,
+    blank: metadata.blank,
     ...(header.origin === undefined ? {} : { origin: header.origin }),
     ...(header.parentSession === undefined ? {} : { parentSessionId: header.parentSession }),
-    projections: {
-      kind: 'cached' as const,
-      asOfSeq: events.at(-1)?.seq ?? -1,
-      values: { title: sourceTitleOf(events) ?? null, sessionListMetadata: { blank, lastPromptAt } },
-    },
+    projections,
   }
   // The Web controller is optional. Its event contract is structural and the
   // host gateway applies the same session access rules as for native forks.
@@ -141,7 +215,7 @@ function dependenciesOf(ctx: Context): CloneDependencies {
     workspaceRegistry: ctx.workspaceRegistry,
     projections: ctx.sessions.messageProjections,
     projectionCache: ctx.get('sessionProjectionCache') as ProjectionCacheLike | undefined,
-    publishSession: (header, events) => publishSession(ctx, header, events),
+    publishSession: (header, events, projections) => publishSession(ctx, header, events, projections),
     attachments: ctx.get('attachments') as AttachmentCheckerLike | undefined,
     titleReader: { list: (signal) => collectTakenTitles(ctx, signal) },
     logger: ctx.logger,
