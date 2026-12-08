@@ -1,0 +1,158 @@
+# DEVELOPMENT — @zhourenke/dsh-surface-clone
+
+本文件面向维护者，不进入安装载荷（`package.json` 的 `files` 不含它）。
+
+## 1. 设计边界
+
+- **只迁移当前 surface。** 输入是源会话在一个切点上的 `snapshotEvents()` 与 `deriveMessages()`；输出是一个全新的、`isSeeded: false`、`delegationDepth: 0` 的 V4 会话。
+- **零模型调用、零工具执行。** 所有工作都是纯数据转换 + 宿主持久化；命令处理器不访问 `llm` 或 `tools` 服务。
+- **严格模式。** 无法证明等价的输入直接拒绝，绝不静默摘要、截断、补造 `tool/result` 或退回全量 fork。
+- **源 Agent 的运行时状态不迁移。** 运行中的工具执行器、审批、后台任务、子代理运行状态仍属于源会话；首版要求源 Agent `status === 'idle'` 且 inbox 为空。
+
+## 2. 文件
+
+| 文件 | 职责 |
+|---|---|
+| `src/index.ts` | 插件入口、`/surface-clone` 命令、`preview/apply/attach` 解析、`apply()` 注册 |
+| `src/source.ts` | 活的切点快照、settled 检查、unsupported 事件检查、有效状态提取、确定性目标 id |
+| `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息与工具配对 |
+| `src/preflight.ts` | 写盘前双重宿主校验 + 写后冷读复验 |
+| `src/clone.ts` | 持久化编排、幂等复用、工作区挂接、挂接失败重试 |
+| `src/attachments.ts` | 可见附件在宿主机文件上的可达性检查 |
+| `src/format.ts` | 命令结果文案 |
+| `src/errors.ts` | 稳定错误码与 `SurfaceCloneError` |
+
+## 3. 事件重建形状
+
+最小事件形状（每个 step 的 `turn`/`step` 由规划器按新编号重写）：
+
+```text
+[model/selection]          log-only, 最新有效选择
+[agent-preset/selected]    log-only, 最新有效预设
+[working-directory/change] log-only, 最新有效 cwd
+turn/start {turn:1}
+  step/start {turn:1, step:1}
+    system/message   append, 保护头（源没有 system 节点时插入空 system）
+    user/message     append, 当前投影后的消息
+    request/header   log-only, 源最新 header，reason: 'initial'
+    assistant/message append, 当前消息 + 原 stream/usage/replay state
+    tool/call        same callId / name / raw arguments
+    tool/result      append, 当前可见结果（含 error/meta）
+  step/end
+turn/end {kind:'completed'}
+```
+
+规划器按 surface 节点顺序遍历，规则：
+
+- `system` 必须是第一个 surface 节点；否则先插一条空 system 保护头。空 system 不产生模型消息。
+- `user` 出现在 assistant 之后时关闭当前 turn，开下一个 turn；多条连续 user 留在同一 step。
+- 同一 turn 内连续 assistant（中间没有 user）推进到下一个 step。
+- assistant 的 `tool-call` block 按内容顺序查找源 `tool/call`，校验 `name` 与 `arguments` 完全一致后重发射；`tool/result` 按 surface 顺序发射，确保并行工具的结果顺序与源一致。
+- step 关闭前所有 call 必须已经 resolve；否则 `TOOL_CALL_UNRESOLVED`。
+- compaction 检查点就是当前 surface 上的 `user/message`，按普通 append 放回实际位置，`source`（含 `compact-checkpoint` 标记）原样保留；`sourceEventSeqs` 丢弃（旧 seq 不再合法）。
+- 所有 `seq` 从 0 连续，`turn`/`step` 从 1 连续；只重映射明确支持的事件，不递归改写看似 ID/seq 的字段。
+
+## 4. 工具保真
+
+- `tool/call` 不直接进入 provider 消息，但它是 V4 日志配对、UI 卡片和恢复依赖，因此必须与 assistant block 一致。
+- `tool/result` 使用**当前投影后的 message**，而不是原始事件内容：tool-result replacement（如 pruner）只迁移当前可见内容，被遮蔽的旧正文不会复活。
+- 大结果按 content 原样复制；测试用中文/多字节文本做 UTF-8 字节比较。
+- `TOOL_NOT_STARTED` 修复结果被拒绝：它需要一个精确的历史修复语义，首版不伪造。
+
+## 5. 有效状态与工具定义
+
+- 复制最新的 `request/header`（provider/model/reasoning/sampling/tools）。目标的 `modelSelection` 投影会由该 header 得到 `lastUsed`，从而按源模型路由继续。
+- 若源在最后一个 header 之后还有 pending `model/selection`，一并复制，目标的 `next` 选择与源保持一致。
+- `agent-preset/selected` 与 `working-directory/change` 一并复制；header 的 `agentPreset` 取有效预设。
+- 历史工具名必须都能在最新 header 的 `tools` 中找到；否则拒绝 `UNSUPPORTED_TOOL_HISTORY`。原因：目标只带一个 header，无法证明历史工具定义与源 `toolHistory()` 等价。
+- 不复制 `request/context`；它是路由元数据，恢复后由目标重新解析。
+
+## 6. 幂等与重试
+
+目标 id 是确定性的：
+
+```text
+sha256("dsh-surface-clone:v1:<sourceId>:<eventCount>:<lastEventTime>")[0..32]
+→ "session-clone-<32 hex>"
+```
+
+- 事件时间固定取源 cut 的最后一个事件时间，不取墙钟；因此同一 cut 重复规划得到完全相同的事件前缀。
+- 已存在目标时，按前缀逐事件 `isDeepStrictEqual` 复验；通过则复用并确保挂接，不写第二份会话。
+- 目标已被继续对话时，前缀仍然相等；复验通过，后续事件保留。
+- 挂接失败不会回滚已落盘目标；错误信息带目标 id，`/surface-clone attach <id>` 只重试挂接。
+- 只有前缀不一致才报 `TARGET_CONFLICT`，绝不覆盖。
+
+## 7. 落盘与冷读
+
+复用官方导入器的冷创建路径：
+
+```text
+preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
+→ sessionPersistence.create(header, { inheritedEventCount: 0 })
+→ handle.append(events)
+→ handle.flush()
+→ handle.close()
+→ open(id, 'read') + read(0)
+→ restoreReleasedV4Artifact + Session.create + message deep-equal
+→ workspace.attachSession(id)
+→ optional projectionCache.coldSnapshot(header, 0, events)
+```
+
+- `Session.create` 校验消息形状与 surface 折叠；`restoreReleasedV4Artifact` 校验 V4 header、词汇表、生命周期、工具配对与所有权。
+- JSONL 冷读在 `finish()` 里再次跑 `assertReleasedV4Relationships`，所以写后回读是真正的冷读门槛。
+- `projectionCache` 是可选服务：`ctx.get('sessionProjectionCache')`，失败只 warn。
+
+## 8. 依赖与安装形态
+
+- 宿主包全部是 `peerDependencies`（optional），运行时从插件自己的 `node_modules` 解析（本工作区用连接点安装）。没有把宿主服务实例或品牌对象传给插件自己的纯函数校验器，所以不会出现跨副本的模块私有状态问题。
+- 如果从 git 安装，pnpm 不会自动安装 optional peer；那时需要保证 `@deepseek-ai/dsh-session`、`@deepseek-ai/dsh-session-format-v3-to-v4`、`@deepseek-ai/dsh-commands/brand` 等可从插件目录解析。当前 README 只承诺连接点安装，不承诺 GitHub 一条命令安装。
+- 新增内部模块时，`package.json` 的 `files` 必须覆盖 `lib/**/*.js`；只列 `lib/index.js` 会让安装载荷缺模块，而本地 `pnpm test` 仍然全绿。
+
+## 9. 测试矩阵
+
+`pnpm test` 先构建再跑全部用例。覆盖：
+
+- 模块契约：`name` / `inject` / `apply` / 命令注册
+- 普通多轮：surface 顺序、角色、来源、工具配对、大结果字节
+- 无 system 头的空保护头
+- 标准 compaction replacement：检查点位置、shadowed 历史不进入目标
+- tool-result replacement：当前可见内容而非旧版本
+- 危险边界：开放 step、开放 turn、开放 compaction、缺 call、缺 result、call 参数不匹配、子代理、developer message、image offload、历史工具定义缺失、附件缺失、busy/inbox 非空
+- 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突
+- 命令路径：preview 不写盘、apply 创建、apply 复用、attach、busy/inbox/未知参数错误
+
+尚未自动化的验收（需要真实 Web 宿主）：
+
+- 重启 DSH 后新会话出现在列表并能继续对话
+- 固定模型/预设/工具/运行时输入下，源与目标的下一条相同 prompt 的有效 provider 请求等价
+- 真实 provider 路由可用性（源模型必须仍在目标部署中）
+
+## 10. 提交前检查
+
+```powershell
+pnpm install --no-frozen-lockfile
+pnpm run typecheck
+pnpm run build
+pnpm test
+git status --porcelain          # 构建后必须干净
+git ls-files lib/index.js lib/types/index.d.ts cordis.patch.yml
+pnpm pack --dry-run
+```
+
+`pnpm pack --dry-run` 应包含 `lib/index.js`、所有内部 `lib/*.js`、`lib/types/*.d.ts`、`cordis.patch.yml`、`icon.svg`、`locale/*.json`、`package.json`、`README.md`、`LICENSE`。再加本工作区的 payload 断言脚本（声明入口都在载荷里、无空 `files` pattern、没有跟踪文件被静默丢弃）。
+
+显示元数据与准入闸门：
+
+```powershell
+# 用宿主自己的 readPluginMeta() 读一次；安装前 parentURL 指向 profile 会返回 undefined
+# 安装到 profile 后再跑
+node -e "…readPluginMeta…"
+node -e "…evaluatePluginCompatibility…"
+```
+
+## 11. 后续扩展
+
+- **Web 操作入口**：把 `createSurfaceClone` / `attachExistingClone` 包进有会话访问校验的 Host 操作，前端只提交源 id、预览时的会话游标与操作 id；操作 id 可按源 cut 去重（当前目标 id 已按 cut 确定性生成）。
+- **更多 log-only 状态**：todo、goal、plan、子代理目录、标题。复制前要逐个确认其事件不引用旧 seq，且目标投影不会因此矛盾。
+- **动态工具增删**：需要把历史 `request/header` 与 `developer/message` 按新 seq 重映射，并证明目标 `toolHistory()` 与源一致。
+- **image/offload**：需要把当前投影后的 `offloaded: true` 块物化进目标消息，或重新放回 offload 决策并重映射 `targets[].seq`；两条路都要额外验收。

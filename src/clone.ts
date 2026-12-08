@@ -1,0 +1,328 @@
+/**
+ * Durable creation, read-back verification, workspace attachment, and retry.
+ *
+ * This layer never calls a model and never runs a tool. It reuses the official
+ * cold-write path (`create → append → flush → close → cold read → attach`).
+ *
+ * @module @zhourenke/dsh-surface-clone/clone
+ */
+
+import { isDeepStrictEqual } from 'node:util'
+import type { Message } from '@deepseek-ai/dsh-llm'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader, SessionId, SessionMessageProjection } from '@deepseek-ai/dsh-session'
+import type SessionPersistence from '@deepseek-ai/dsh-session-persistence'
+import type { Workspace } from '@deepseek-ai/dsh-workspace'
+import { assertAttachments } from './attachments.js'
+import type { AttachmentCheckerLike } from './attachments.js'
+import { SurfaceCloneError, errorText } from './errors.js'
+import { planSurfaceClone } from './plan.js'
+import type { ClonePlan, CloneStats } from './plan.js'
+import { preflightPlan, verifyStoredClone } from './preflight.js'
+import { cloneTargetId } from './source.js'
+
+/** The narrow projection-cache face used after a successful write. */
+export interface ProjectionCacheLike {
+  coldSnapshot(meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): unknown
+}
+
+/** The narrow workspace-registry face used for attachment. */
+export interface WorkspaceRegistryLike {
+  list(): readonly Workspace[]
+  resolveByPath(path: string): Promise<Workspace | undefined>
+}
+
+/** Host services the operation needs. */
+export interface CloneDependencies {
+  /** Durable session storage. */
+  readonly persistence: SessionPersistence
+  /** Workspace membership registry. */
+  readonly workspaceRegistry: WorkspaceRegistryLike
+  /** Installed message projections for the live surface. */
+  readonly projections: readonly SessionMessageProjection[]
+  /** Optional persisted-projection cache. */
+  readonly projectionCache?: ProjectionCacheLike
+  /** Optional attachment store used to verify visible attachment references. */
+  readonly attachments?: AttachmentCheckerLike
+  /** Optional diagnostic sink. */
+  readonly logger?: { warn(message: string): void }
+}
+
+/** One exact source cut to write. */
+export interface CloneRequest {
+  /** Source session identity. */
+  readonly sourceId: SessionId
+  /** Source header at the cut. */
+  readonly sourceHeader: SessionHeader
+  /** Complete source log at the cut. */
+  readonly sourceEvents: readonly SessionEvent[]
+  /** Exact messages the source session derives at the cut. */
+  readonly sourceMessages: readonly Message[]
+  /** Cancellation for storage work. */
+  readonly signal?: AbortSignal
+  /** Clock override for deterministic tests. */
+  readonly now?: number
+}
+
+/** Result of a create-or-reuse operation. */
+export interface CloneResult {
+  /** Target session identity. */
+  readonly id: SessionId
+  /** Stored target header. */
+  readonly header: SessionHeader
+  /** Workspace the target was attached to. */
+  readonly workspace: Workspace
+  /** Plan statistics. */
+  readonly stats: CloneStats
+  /** Whether an earlier attempt already stored the target. */
+  readonly reused: boolean
+}
+
+/** One stored target read back from persistence. */
+interface StoredClone {
+  readonly header: SessionHeader
+  readonly inheritedEventCount: number
+  readonly events: readonly SessionEvent[]
+}
+
+/**
+ * Read one stored clone through a read-only handle.
+ * @param persistence - storage service.
+ * @param id - target session.
+ * @param signal - optional cancellation.
+ * @returns header, inherited cut, and complete stored log.
+ */
+async function readStoredClone(
+  persistence: SessionPersistence,
+  id: SessionId,
+  signal?: AbortSignal,
+): Promise<StoredClone> {
+  const options = signal === undefined ? undefined : { signal }
+  const handle = await persistence.open(id, 'read', options)
+  try {
+    const result = await handle.read(0, undefined, options)
+    return {
+      header: handle.header,
+      inheritedEventCount: handle.inheritedEventCount,
+      events: result.events,
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * Find the workspace that owns the source, falling back to the header cwd.
+ * @param dependencies - host services.
+ * @param sourceId - source session.
+ * @param cwd - absolute source working directory.
+ * @returns the owning workspace.
+ * @throws {SurfaceCloneError} when no workspace owns the source cut.
+ */
+async function findWorkspace(
+  dependencies: CloneDependencies,
+  sourceId: SessionId,
+  cwd: string,
+): Promise<Workspace> {
+  const listed = dependencies.workspaceRegistry.list().find((workspace) => workspace.sessionIds.includes(sourceId))
+  if (listed !== undefined) return listed
+  const resolved = await dependencies.workspaceRegistry.resolveByPath(cwd)
+  if (resolved !== undefined) return resolved
+  throw new SurfaceCloneError(
+    'ATTACH_UNKNOWN_WORKSPACE',
+    `No workspace owns the source session or its working directory ${JSON.stringify(cwd)}. The clone was not created.`,
+  )
+}
+
+/**
+ * Attach one stored target, naming the target id on failure so the caller can
+ * retry attachment without creating a second session.
+ */
+async function attachTarget(targetId: SessionId, workspace: Workspace): Promise<void> {
+  try {
+    await workspace.attachSession(targetId)
+  } catch (error) {
+    throw new SurfaceCloneError(
+      'ATTACH_FAILED',
+      `Stored session ${String(targetId)} but could not add it to workspace ${JSON.stringify(workspace.title)}: ${errorText(error)}. Run /surface-clone attach ${String(targetId)} to retry attachment.`,
+      { cause: error },
+    )
+  }
+}
+
+/** Reuse one already-stored target after proving its prefix is this exact clone. */
+async function reuseStoredClone(
+  dependencies: CloneDependencies,
+  plan: ClonePlan,
+  request: CloneRequest,
+  workspace: Workspace,
+): Promise<CloneResult> {
+  let stored: StoredClone
+  try {
+    stored = await readStoredClone(dependencies.persistence, plan.header.id, request.signal)
+  } catch (error) {
+    throw new SurfaceCloneError(
+      'TARGET_UNREADABLE',
+      `Session ${String(plan.header.id)} already exists but could not be read back: ${errorText(error)}`,
+      { cause: error },
+    )
+  }
+  verifyStoredClone(plan, stored.header, stored.events, stored.inheritedEventCount)
+  await attachTarget(plan.header.id, workspace)
+  return {
+    id: plan.header.id,
+    header: stored.header,
+    workspace,
+    stats: plan.stats,
+    reused: true,
+  }
+}
+
+/**
+ * Create (or reuse) the deterministic clone of one source cut.
+ *
+ * Reuse is keyed by the source identity and exact cut, so a retry after a lost
+ * command result cannot create a second session. A stored target is accepted
+ * only when its event prefix is byte-identical to the plan.
+ * @param dependencies - host services.
+ * @param request - exact source cut.
+ * @returns the stored target and its workspace.
+ */
+export async function createSurfaceClone(
+  dependencies: CloneDependencies,
+  request: CloneRequest,
+): Promise<CloneResult> {
+  request.signal?.throwIfAborted()
+  const targetId = cloneTargetId(request.sourceId, request.sourceEvents)
+  // Times are derived from the source cut, not the wall clock: the same cut
+  // must plan to the identical event prefix so a retry can be recognized as
+  // the same clone instead of conflicting with it.
+  const cutTime = request.sourceEvents[request.sourceEvents.length - 1]?.time ?? request.now ?? Date.now()
+  const createdAt = request.now ?? cutTime
+  const plan = planSurfaceClone({
+    sourceId: request.sourceId,
+    sourceHeader: request.sourceHeader,
+    sourceEvents: request.sourceEvents,
+    projections: dependencies.projections,
+    targetId,
+    createdAt,
+    // Event times are always the cut time, never the wall clock and never a
+    // caller override: identical cuts must produce identical events.
+    now: cutTime,
+  })
+  if (!isDeepStrictEqual(plan.sourceMessages, request.sourceMessages)) {
+    throw new SurfaceCloneError(
+      'SOURCE_PROJECTION_MISMATCH',
+      'The installed message projections derive a different surface than the live source session reports. No clone was created.',
+    )
+  }
+  assertAttachments(plan.sourceMessages, dependencies.attachments)
+  preflightPlan(plan)
+  request.signal?.throwIfAborted()
+
+  const workspace = await findWorkspace(dependencies, request.sourceId, plan.header.cwd as string)
+  const existing = await dependencies.persistence.stat(targetId, request.signal === undefined ? undefined : { signal: request.signal })
+  if (existing !== undefined) {
+    return reuseStoredClone(dependencies, plan, request, workspace)
+  }
+
+  let handle
+  try {
+    handle = await dependencies.persistence.create(plan.header, {
+      ...(request.signal === undefined ? {} : { signal: request.signal }),
+      inheritedEventCount: SessionLogOffset(0),
+    })
+  } catch (error) {
+    // A concurrent attempt may have won the create race. Reuse it rather than
+    // reporting a failure the user would retry into a duplicate.
+    const raced = await dependencies.persistence.stat(targetId).catch(() => undefined)
+    if (raced !== undefined) return reuseStoredClone(dependencies, plan, request, workspace)
+    throw new SurfaceCloneError(
+      'PERSIST_FAILED',
+      `Could not create the target session: ${errorText(error)}`,
+      { cause: error },
+    )
+  }
+
+  try {
+    await handle.append(plan.events, request.signal === undefined ? undefined : { signal: request.signal })
+    await handle.flush(request.signal === undefined ? undefined : { signal: request.signal })
+  } catch (error) {
+    throw new SurfaceCloneError(
+      'PERSIST_FAILED',
+      `Stored session ${String(targetId)} could not be completed: ${errorText(error)}. Run /surface-clone attach ${String(targetId)} after inspecting it.`,
+      { cause: error },
+    )
+  } finally {
+    await handle.close()
+  }
+
+  let stored: StoredClone
+  try {
+    stored = await readStoredClone(dependencies.persistence, targetId, request.signal)
+  } catch (error) {
+    throw new SurfaceCloneError(
+      'TARGET_UNREADABLE',
+      `Stored session ${String(targetId)} could not be read back from disk: ${errorText(error)}. Run /surface-clone attach ${String(targetId)} to retry attachment.`,
+      { cause: error },
+    )
+  }
+  verifyStoredClone(plan, stored.header, stored.events, stored.inheritedEventCount)
+
+  const cache = dependencies.projectionCache
+  if (cache !== undefined) {
+    try {
+      cache.coldSnapshot(stored.header, SessionLogOffset(0), stored.events)
+    } catch (error) {
+      dependencies.logger?.warn(`surface-clone: projection cache checkpoint failed: ${errorText(error)}`)
+    }
+  }
+
+  await attachTarget(targetId, workspace)
+  return {
+    id: targetId,
+    header: stored.header,
+    workspace,
+    stats: plan.stats,
+    reused: false,
+  }
+}
+
+/**
+ * Attach an already-stored clone without creating anything.
+ * @param dependencies - host services.
+ * @param id - stored target session.
+ * @param signal - optional cancellation.
+ * @returns the stored header and its workspace.
+ */
+export async function attachExistingClone(
+  dependencies: CloneDependencies,
+  id: SessionId,
+  signal?: AbortSignal,
+): Promise<{ header: SessionHeader; workspace: Workspace }> {
+  let stored: StoredClone
+  try {
+    stored = await readStoredClone(dependencies.persistence, id, signal)
+  } catch (error) {
+    throw new SurfaceCloneError(
+      'TARGET_UNREADABLE',
+      `Stored session ${String(id)} could not be read: ${errorText(error)}`,
+      { cause: error },
+    )
+  }
+  const listed = dependencies.workspaceRegistry.list().find((workspace) => workspace.sessionIds.includes(id))
+  const workspace =
+    listed ??
+    (stored.header.cwd === undefined
+      ? undefined
+      : await dependencies.workspaceRegistry.resolveByPath(stored.header.cwd))
+  if (workspace === undefined) {
+    throw new SurfaceCloneError(
+      'ATTACH_UNKNOWN_WORKSPACE',
+      `No workspace owns the stored session or its working directory ${JSON.stringify(stored.header.cwd)}; session ${String(id)} was not attached.`,
+    )
+  }
+  await attachTarget(id, workspace)
+  return { header: stored.header, workspace }
+}
+

@@ -1,0 +1,91 @@
+/**
+ * Source-session admission: settle the live cut, refuse unsupported history,
+ * and derive the deterministic target identity.
+ *
+ * @module @zhourenke/dsh-surface-clone/source
+ */
+import type { Message } from '@deepseek-ai/dsh-llm';
+import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session';
+/** The narrow live-session face this plugin reads. */
+export interface LiveSession {
+    readonly id: SessionIdType;
+    readonly header: SessionHeader;
+    /** Next event sequence number (the log length). */
+    readonly seq: number;
+    /** Immutable snapshot of the complete contiguous log. */
+    snapshotEvents(): readonly SessionEvent[];
+    /** Current model-visible messages. */
+    deriveMessages(): Message[];
+}
+/** The narrow live-agent face this plugin reads. */
+export interface LiveAgent {
+    /** `idle` means no driver is active. */
+    readonly status: 'idle' | 'running';
+    /** Durable pending input owned by the driver. */
+    readonly inbox: {
+        readonly nextTurn: readonly unknown[];
+        readonly nextStep: readonly unknown[];
+    };
+    /** The session this agent drives. */
+    readonly session: LiveSession;
+}
+/** One exact source cut: header, raw log, and its derived messages. */
+export interface SourceSnapshot {
+    readonly id: SessionIdType;
+    readonly header: SessionHeader;
+    readonly events: readonly SessionEvent[];
+    readonly messages: readonly Message[];
+}
+/**
+ * Capture one exact live cut after proving the agent is settled.
+ *
+ * The check order matters for the user: a running turn is reported before its
+ * pending inbox, and a pending inbox is reported before any log inspection.
+ * @param agent - receiving live agent.
+ * @returns the exact source cut.
+ * @throws {SurfaceCloneError} when the agent is running or still owns pending input.
+ */
+export declare function snapshotLiveSource(agent: LiveAgent): SourceSnapshot;
+/**
+ * Refuse log shapes strict mode cannot reproduce without inventing state.
+ * @param header - source header.
+ * @param events - complete source log.
+ * @throws {SurfaceCloneError} naming the first unsupported feature.
+ */
+export declare function assertSupportedSource(header: SessionHeader, events: readonly SessionEvent[]): void;
+/**
+ * Prove the source log is settled: no open turn, step, or compaction.
+ * @param events - complete source log.
+ * @throws {SurfaceCloneError} naming the open boundary.
+ */
+export declare function assertSettledSource(events: readonly SessionEvent[]): void;
+/** Latest event of one type without requiring compile-time knowledge of plugin event types. */
+export declare function latestMatching(events: readonly SessionEvent[], type: string): SessionEvent | undefined;
+/** Effective durable state that a continuation needs beyond the message surface. */
+export interface EffectiveState {
+    /** Latest explicit model selection, if any. */
+    readonly modelSelection?: SessionEvent;
+    /** Latest selected agent preset, if any. */
+    readonly agentPreset?: SessionEvent;
+    /** Latest working-directory change, if any. */
+    readonly workingDirectory?: SessionEvent;
+    /** Latest request header in force. */
+    readonly requestHeader?: SessionEvent;
+}
+/**
+ * Collect effective log-only state that must travel with the visible surface.
+ * @param events - complete source log.
+ * @returns the latest state events.
+ */
+export declare function effectiveState(events: readonly SessionEvent[]): EffectiveState;
+/**
+ * Derive the deterministic target id for one source cut.
+ *
+ * Re-running the command at the same cut reuses the same session id, so a
+ * retry after a lost result cannot create a second stored session. A later cut
+ * (the source log grew) produces a different id automatically.
+ * @param sourceId - source session identity.
+ * @param events - exact source log at the cut.
+ * @returns the target identity.
+ */
+export declare function cloneTargetId(sourceId: SessionIdType, events: readonly SessionEvent[]): SessionIdType;

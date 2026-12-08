@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Surface 续接",
+    "description": "不调用模型，把当前模型可见的 surface 重建为新会话，保留原生工具配对与完整可见工具输出"
+  }
+}

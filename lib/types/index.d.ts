@@ -1,0 +1,32 @@
+/**
+ * `/surface-clone` — rebuild the current model-visible surface as a new,
+ * independent V4 session without a model call.
+ *
+ * One settled source cut becomes one dense target log: the visible system,
+ * user, assistant, tool-call, and tool-result records keep their original
+ * identity and content, while shadowed history, attempts, retries, permissions,
+ * and run state stay behind. A running turn, pending inbox, open compaction,
+ * unsupported projection, or incomplete tool pair is refused loudly.
+ *
+ * @module @zhourenke/dsh-surface-clone
+ */
+import type { Context } from '@deepseek-ai/cordis';
+export { SurfaceCloneError } from './errors.js';
+export type { SurfaceCloneErrorCode } from './errors.js';
+export { assertAttachments } from './attachments.js';
+export type { AttachmentCheckerLike } from './attachments.js';
+export { attachExistingClone, createSurfaceClone } from './clone.js';
+export type { CloneDependencies, CloneRequest, CloneResult, ProjectionCacheLike, WorkspaceRegistryLike } from './clone.js';
+export { planSurfaceClone } from './plan.js';
+export type { ClonePlan, CloneStats, PlanInput } from './plan.js';
+export { preflightPlan, verifyStoredClone } from './preflight.js';
+export { cloneTargetId, snapshotLiveSource } from './source.js';
+/** Plugin identity used by the bundle patch. */
+export declare const name = "surface-clone";
+/** Host services that must be ready before the command can be registered. */
+export declare const inject: string[];
+/**
+ * Register `/surface-clone` for the composed human-command adapters.
+ * @param ctx - host context carrying commands, sessions, persistence, and workspaces.
+ */
+export declare function apply(ctx: Context): void;

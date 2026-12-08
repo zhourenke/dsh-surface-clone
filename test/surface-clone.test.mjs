@@ -1,0 +1,793 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+
+import { Context } from '@deepseek-ai/cordis'
+import {
+  KNOWN_SESSION_EVENT_TYPES,
+  Session,
+  SessionId,
+  SessionSeq,
+  foldSurface,
+} from '@deepseek-ai/dsh-session'
+import { restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
+import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
+
+import {
+  SurfaceCloneError,
+  apply,
+  assertAttachments,
+  attachExistingClone,
+  createSurfaceClone,
+  inject,
+  name,
+  planSurfaceClone,
+  preflightPlan,
+  snapshotLiveSource,
+} from '../lib/index.js'
+
+const CWD = 'C:/tmp/surface-clone-workspace'
+const TOOLS = [{ name: 'read', description: 'read a file', parameters: { type: 'object', properties: {} } }]
+
+/** Deterministic clock and per-fixture event builder. */
+function fixture() {
+  const events = []
+  const base = 1_700_000_000_000
+  return {
+    events,
+    add(type, data, extra = {}) {
+      const event = { type, seq: SessionSeq(events.length), time: base + events.length, data, ...extra }
+      events.push(event)
+      return event
+    },
+    header(id) {
+      return {
+        version: 4,
+        id: SessionId(id),
+        createdAt: base,
+        cwd: CWD,
+        isSeeded: false,
+        delegationDepth: 0,
+        agentPreset: 'solo',
+      }
+    },
+  }
+}
+
+const SYSTEM = {
+  id: 'msg-system',
+  role: 'system',
+  content: [{ type: 'text', text: 'SYSTEM PROMPT' }],
+  source: { kind: 'system-prompt' },
+}
+const USER1 = { id: 'msg-user-1', role: 'user', content: [{ type: 'text', text: 'first request' }], source: { kind: 'user' } }
+const USER2 = { id: 'msg-user-2', role: 'user', content: [{ type: 'text', text: 'second request' }], source: { kind: 'user' } }
+const ASSISTANT1 = {
+  id: 'msg-assistant-1',
+  role: 'assistant',
+  source: { kind: 'model', provider: 'provider-a', model: 'model-a' },
+  content: [
+    { type: 'text', text: 'I will read the file.' },
+    { type: 'tool-call', id: 'call-1', name: 'read', arguments: '{"path":"a.txt"}' },
+  ],
+}
+const ASSISTANT2 = {
+  id: 'msg-assistant-2',
+  role: 'assistant',
+  source: { kind: 'model', provider: 'provider-a', model: 'model-a' },
+  content: [{ type: 'text', text: 'finished' }],
+}
+const RESULT_TEXT = '摘要：文件包含中文和多字节字符。'.repeat(4096)
+const TOOL_RESULT = {
+  id: 'msg-tool-1',
+  role: 'tool',
+  source: { kind: 'tool', callId: 'call-1' },
+  toolCallId: 'call-1',
+  content: [{ type: 'text', text: RESULT_TEXT }],
+}
+
+/** Two settled turns with one native tool call and a large multibyte result. */
+function basicSource(id = 'session-source') {
+  const f = fixture()
+  f.add('permission/preset', { preset: 'danger-full-access' })
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  f.add('assistant/attempt', { turn: 1, step: 1, stream: [] })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT1, stream: [] }, { surfaceOp: 'append' })
+  f.add('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'read', arguments: '{"path":"a.txt"}' })
+  f.add('tool/result', { turn: 1, step: 1, message: TOOL_RESULT }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  f.add('turn/start', { turn: 2 })
+  f.add('step/start', { turn: 2, step: 1 })
+  f.add('user/message', USER2, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 2, step: 1, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 2, step: 1 })
+  f.add('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  const header = f.header(id)
+  const session = Session.create(header.id, f.events, header)
+  return { id: header.id, header, events: f.events, messages: session.deriveMessages() }
+}
+
+function planOf(source, target = 'session-target') {
+  return planSurfaceClone({
+    sourceId: source.id,
+    sourceHeader: source.header,
+    sourceEvents: source.events,
+    projections: [],
+    targetId: SessionId(target),
+    createdAt: 1_700_000_100_000,
+    now: 1_700_000_100_000,
+  })
+}
+
+function assertCode(fn, code) {
+  assert.throws(fn, (error) => {
+    assert.ok(error instanceof SurfaceCloneError, `expected SurfaceCloneError, got ${String(error)}`)
+    assert.equal(error.code, code)
+    return true
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Module contract and command registration
+// ---------------------------------------------------------------------------
+
+test('module contract: host name, injected services, and apply', () => {
+  assert.equal(name, 'surface-clone')
+  assert.deepEqual(inject, ['commands', 'sessions', 'sessionPersistence', 'workspaceRegistry'])
+  assert.equal(typeof apply, 'function')
+})
+
+// ---------------------------------------------------------------------------
+// Planner: surface fidelity, tool pairing, and strict refusals
+// ---------------------------------------------------------------------------
+
+test('planner preserves the visible surface, native tool pairing, and full tool output', () => {
+  const source = basicSource()
+  const plan = planOf(source)
+  preflightPlan(plan)
+
+  assert.deepEqual(plan.sourceMessages, source.messages)
+  assert.equal(plan.stats.toolCallCount, 1)
+  assert.equal(plan.stats.toolResultCount, 1)
+  assert.ok(plan.stats.toolResultBytes > RESULT_TEXT.length)
+  assert.ok(plan.stats.sourceDroppedEventCount > 0)
+
+  const keptTypes = plan.events.map((event) => event.type)
+  assert.ok(!keptTypes.includes('assistant/attempt'))
+  assert.ok(!keptTypes.includes('permission/preset'))
+  assert.ok(keptTypes.includes('tool/call'))
+  assert.ok(keptTypes.includes('tool/result'))
+
+  const result = plan.events.find((event) => event.type === 'tool/result')
+  assert.equal(result.data.message.id, 'msg-tool-1')
+  assert.equal(result.data.message.content[0].text, RESULT_TEXT)
+  assert.equal(
+    Buffer.byteLength(JSON.stringify(result.data.message.content), 'utf8'),
+    plan.stats.toolResultBytes,
+  )
+
+  // The original assistant block and the re-emitted tool/call keep the raw
+  // arguments and call id exactly.
+  const assistant = plan.events.find((event) => event.type === 'assistant/message')
+  const block = assistant.data.message.content.find((value) => value.type === 'tool-call')
+  const call = plan.events.find((event) => event.type === 'tool/call')
+  assert.equal(block.id, call.data.callId)
+  assert.equal(block.name, call.data.name)
+  assert.equal(block.arguments, call.data.arguments)
+  assert.equal(call.data.arguments, '{"path":"a.txt"}')
+})
+
+test('planned events pass the released V4 artifact validator', () => {
+  const source = basicSource()
+  const plan = planOf(source)
+  preflightPlan(plan)
+  const artifact = {
+    header: { ...plan.header, delegationDepth: 0 },
+    events: plan.events,
+    inheritedEventCount: 0,
+  }
+  assert.doesNotThrow(() => restoreReleasedV4Artifact(artifact, KNOWN_SESSION_EVENT_TYPES))
+})
+
+test('a source without a system node receives an empty protected head', () => {
+  const source = basicSource('session-no-system')
+  source.events = source.events.filter((event) => event.type !== 'system/message').map((event, index) => ({
+    ...event,
+    seq: SessionSeq(index),
+  }))
+  source.messages = Session.create(source.header.id, source.events, source.header).deriveMessages()
+  const plan = planOf(source, 'session-target-no-system')
+  preflightPlan(plan)
+  assert.deepEqual(plan.sourceMessages, source.messages)
+  const head = plan.events.find((event) => event.type === 'system/message')
+  assert.deepEqual(head.data.message.content, [])
+})
+
+test('a compaction checkpoint is preserved in surface position and shadowed history is omitted', () => {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT1, stream: [] }, { surfaceOp: 'append' })
+  f.add('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'read', arguments: '{"path":"a.txt"}' })
+  f.add('tool/result', { turn: 1, step: 1, message: TOOL_RESULT }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  f.add('turn/start', { turn: 2 })
+  f.add('step/start', { turn: 2, step: 1 })
+  f.add('user/message', USER2, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 2, step: 1, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 2, step: 1 })
+  f.add('turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+  const checkpoint = {
+    id: 'msg-checkpoint',
+    role: 'user',
+    content: [{ type: 'text', text: '[compacted: earlier work]' }],
+    source: { kind: 'compact-checkpoint', compactionId: 'compaction-1' },
+  }
+  f.add('turn/start', { turn: 3 })
+  f.add('step/start', { turn: 3, step: 1 })
+  f.add('compaction/start', { compactionId: 'compaction-1', turn: 3 })
+  f.add('compaction/summary', {
+    compactionId: 'compaction-1',
+    summary: [{ type: 'text', text: 'summary' }],
+    shadowedRange: { start: 3, end: 7 },
+    shadowedSeqs: [3, 5, 7],
+    shadowedTokenCount: 123,
+    provider: 'provider-a',
+    model: 'model-a',
+  })
+  f.add('user/message', checkpoint, {
+    surfaceOp: { op: 'replace', startSeq: SessionSeq(3), endSeq: SessionSeq(7) },
+    sourceEventSeqs: [SessionSeq(18), SessionSeq(19), SessionSeq(3), SessionSeq(5), SessionSeq(7)],
+  })
+  f.add('compaction/end', { compactionId: 'compaction-1', turn: 3 })
+  f.add('step/end', { turn: 3, step: 1 })
+  f.add('turn/end', { turn: 3, reason: { kind: 'completed' } })
+
+  const header = f.header('session-compacted')
+  const session = Session.create(header.id, f.events, header)
+  const source = { id: header.id, header, events: f.events, messages: session.deriveMessages() }
+  const plan = planOf(source, 'session-compacted-clone')
+  preflightPlan(plan)
+
+  assert.deepEqual(plan.sourceMessages, source.messages)
+  assert.equal(plan.stats.checkpointCount, 1)
+  assert.ok(!plan.events.some((event) => String(event.type).startsWith('compaction/')))
+  const clonedCheckpoint = plan.events.find((event) => event.type === 'user/message' && event.data.id === 'msg-checkpoint')
+  assert.deepEqual(clonedCheckpoint.data.source, {
+    kind: 'compact-checkpoint',
+    compactionId: 'compaction-1',
+  })
+  assert.equal(clonedCheckpoint.surfaceOp, 'append')
+  assert.equal(clonedCheckpoint.sourceEventSeqs, undefined)
+})
+
+test('a tool-result replacement contributes its current visible content, not the shadowed original', () => {
+  const f = fixture()
+  const original = {
+    id: 'msg-tool-1',
+    role: 'tool',
+    source: { kind: 'tool', callId: 'call-1' },
+    toolCallId: 'call-1',
+    content: [{ type: 'text', text: 'ORIGINAL-CONTENT-THAT-MUST-NOT-SURVIVE' }],
+  }
+  const replacement = {
+    ...original,
+    content: [{ type: 'text', text: 'PRUNED-VISIBLE-CONTENT' }],
+  }
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT1, stream: [] }, { surfaceOp: 'append' })
+  f.add('tool/call', { turn: 1, step: 1, callId: 'call-1', name: 'read', arguments: '{"path":"a.txt"}' })
+  f.add('tool/result', { turn: 1, step: 1, message: original }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  f.add('turn/start', { turn: 2 })
+  f.add('step/start', { turn: 2, step: 1 })
+  f.add('compaction/prune', {
+    shadowedRange: { start: 7, end: 7 },
+    shadowedSeqs: [7],
+    shadowedTokenCount: 10,
+  })
+  f.add('tool/result', { turn: 1, step: 1, message: replacement }, {
+    surfaceOp: { op: 'replace', startSeq: SessionSeq(7), endSeq: SessionSeq(7) },
+    sourceEventSeqs: [SessionSeq(7)],
+  })
+  f.add('step/end', { turn: 2, step: 1 })
+  f.add('turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+  const header = f.header('session-replaced')
+  const session = Session.create(header.id, f.events, header)
+  const source = { id: header.id, header, events: f.events, messages: session.deriveMessages() }
+  const plan = planOf(source, 'session-replaced-clone')
+  preflightPlan(plan)
+  assert.deepEqual(plan.sourceMessages, source.messages)
+  const cloned = plan.events.find((event) => event.type === 'tool/result')
+  assert.equal(cloned.data.message.content[0].text, 'PRUNED-VISIBLE-CONTENT')
+  assert.ok(!JSON.stringify(plan.events).includes('ORIGINAL-CONTENT-THAT-MUST-NOT-SURVIVE'))
+})
+
+test('open step, open turn, and open compaction are refused', () => {
+  const openStep = fixture()
+  openStep.add('turn/start', { turn: 1 })
+  openStep.add('step/start', { turn: 1, step: 1 })
+  openStep.add('user/message', USER1, { surfaceOp: 'append' })
+  assertCode(() => planOf({ id: SessionId('s-open-step'), header: openStep.header('s-open-step'), events: openStep.events, messages: [] }), 'SOURCE_OPEN_STEP')
+
+  const openTurn = fixture()
+  openTurn.add('turn/start', { turn: 1 })
+  openTurn.add('step/start', { turn: 1, step: 1 })
+  openTurn.add('user/message', USER1, { surfaceOp: 'append' })
+  openTurn.add('step/end', { turn: 1, step: 1 })
+  assertCode(() => planOf({ id: SessionId('s-open-turn'), header: openTurn.header('s-open-turn'), events: openTurn.events, messages: [] }), 'SOURCE_OPEN_TURN')
+
+  const openCompaction = basicSource('session-open-compaction')
+  openCompaction.events.push({
+    type: 'compaction/start',
+    seq: SessionSeq(openCompaction.events.length),
+    time: 1_700_000_200_000,
+    data: { compactionId: 'open', turn: null },
+  })
+  assertCode(() => planOf(openCompaction), 'SOURCE_OPEN_COMPACTION')
+})
+
+test('a missing tool call, missing result, and mismatched pair are refused', () => {
+  const missingCall = basicSource('session-missing-call')
+  missingCall.events = missingCall.events.filter((event) => event.type !== 'tool/call').map((event, index) => ({
+    ...event,
+    seq: SessionSeq(index),
+  }))
+  assertCode(() => planOf(missingCall, 'session-missing-call-clone'), 'TOOL_CALL_MISSING')
+
+  const missingResult = basicSource('session-missing-result')
+  missingResult.events = missingResult.events.filter((event) => event.type !== 'tool/result').map((event, index) => ({
+    ...event,
+    seq: SessionSeq(index),
+  }))
+  assertCode(() => planOf(missingResult, 'session-missing-result-clone'), 'TOOL_CALL_UNRESOLVED')
+
+  const mismatch = basicSource('session-mismatch')
+  const call = mismatch.events.find((event) => event.type === 'tool/call')
+  call.data = { ...call.data, arguments: '{"path":"different.txt"}' }
+  assertCode(() => planOf(mismatch, 'session-mismatch-clone'), 'TOOL_CALL_MISMATCH')
+})
+
+test('subagent sessions, developer messages, image offload, and missing historical tool definitions are refused', () => {
+  const subagent = basicSource('session-subagent')
+  subagent.header = { ...subagent.header, origin: 'subagent', delegationDepth: 1 }
+  assertCode(() => planOf(subagent, 'session-subagent-clone'), 'SOURCE_SUBAGENT')
+
+  const developer = basicSource('session-developer')
+  developer.events.splice(5, 0, {
+    type: 'developer/message',
+    seq: SessionSeq(5),
+    time: 1_700_000_300_000,
+    data: {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'msg-developer',
+        role: 'developer',
+        source: { kind: 'agent' },
+        content: [{ type: 'text', text: 'developer context' }],
+      },
+    },
+    surfaceOp: 'append',
+  })
+  developer.events = developer.events.map((event, index) => ({ ...event, seq: SessionSeq(index) }))
+  assertCode(() => planOf(developer, 'session-developer-clone'), 'UNSUPPORTED_DEVELOPER_MESSAGE')
+
+  const offload = basicSource('session-offload')
+  offload.events.push({
+    type: 'image/offload',
+    seq: SessionSeq(offload.events.length),
+    time: 1_700_000_400_000,
+    data: { targets: [{ seq: SessionSeq(3), imageIndexes: [0] }] },
+  })
+  assertCode(() => planOf(offload, 'session-offload-clone'), 'UNSUPPORTED_IMAGE_OFFLOAD')
+
+  const noToolDefinition = basicSource('session-tool-history')
+  const headerEvent = noToolDefinition.events.find((event) => event.type === 'request/header')
+  headerEvent.data = {
+    ...headerEvent.data,
+    header: {
+      ...headerEvent.data.header,
+      tools: [{ name: 'other', description: 'other', parameters: { type: 'object', properties: {} } }],
+    },
+  }
+  assertCode(() => planOf(noToolDefinition, 'session-tool-history-clone'), 'UNSUPPORTED_TOOL_HISTORY')
+})
+
+test('visible attachments are checked before writing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-attachment-'))
+  try {
+    const present = join(root, 'present.png')
+    await writeFile(present, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    const message = {
+      id: 'msg-image',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'attachment-1', name: 'pic.png' } }],
+    }
+    const presentChecker = {
+      imageHostPath: () => present,
+      fileHostPath: () => undefined,
+    }
+    assert.doesNotThrow(() => assertAttachments([message], presentChecker))
+    const missingChecker = {
+      imageHostPath: () => join(root, 'missing.png'),
+      fileHostPath: () => undefined,
+    }
+    assertCode(() => assertAttachments([message], missingChecker), 'MISSING_ATTACHMENT')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the source must be idle with an empty inbox', () => {
+  const source = basicSource()
+  const session = {
+    id: source.id,
+    header: source.header,
+    seq: source.events.length,
+    snapshotEvents: () => source.events,
+    deriveMessages: () => source.messages,
+  }
+  assertCode(
+    () => snapshotLiveSource({ status: 'running', inbox: { nextTurn: [], nextStep: [] }, session }),
+    'SOURCE_BUSY',
+  )
+  assertCode(
+    () => snapshotLiveSource({ status: 'idle', inbox: { nextTurn: [USER1], nextStep: [] }, session }),
+    'SOURCE_INBOX_NOT_EMPTY',
+  )
+  const captured = snapshotLiveSource({ status: 'idle', inbox: { nextTurn: [], nextStep: [] }, session })
+  assert.deepEqual(captured.messages, source.messages)
+  assert.equal(captured.events.length, source.events.length)
+})
+
+// ---------------------------------------------------------------------------
+// Durable write, cold read, idempotent retry, and workspace attachment
+// ---------------------------------------------------------------------------
+
+async function openStore(root) {
+  const ctx = new Context()
+  await jsonl.apply(ctx, { root, compression: 'zstd' })
+  return ctx
+}
+
+function workspaceFor(sourceId, { failAttach = false } = {}) {
+  const attached = []
+  const workspace = {
+    id: 'workspace-1',
+    path: CWD,
+    title: 'Surface Clone Test',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    sessionIds: [sourceId],
+    setTitle: async () => {},
+    attachSession: async (id) => {
+      if (failAttach) throw new Error('simulated workspace write failure')
+      attached.push(id)
+      if (!workspace.sessionIds.includes(id)) workspace.sessionIds = [id, ...workspace.sessionIds]
+    },
+    insertSessionBefore: async () => {},
+    detachSession: async () => {},
+    status: async () => 'ok',
+  }
+  const registry = {
+    list: () => [workspace],
+    resolveByPath: async (path) => (path === CWD ? workspace : undefined),
+  }
+  return { workspace, registry, attached, setFailAttach(value) { failAttach = value } }
+}
+
+async function readBack(persistence, id) {
+  const handle = await persistence.open(id, 'read')
+  try {
+    const { events } = await handle.read(0)
+    return { header: handle.header, inheritedEventCount: handle.inheritedEventCount, events }
+  } finally {
+    await handle.close()
+  }
+}
+
+test('writes a real V4 JSONL artifact, cold-reads it, and reuses it on retry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-'))
+  try {
+    const source = basicSource('session-durable')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry, workspace, attached } = workspaceFor(source.id)
+    const dependencies = { persistence, workspaceRegistry: registry, projections: [] }
+    const request = {
+      sourceId: source.id,
+      sourceHeader: source.header,
+      sourceEvents: source.events,
+      sourceMessages: source.messages,
+      now: 1_700_000_500_000,
+    }
+
+    const result = await createSurfaceClone(dependencies, request)
+    assert.equal(result.reused, false)
+    assert.equal(result.workspace, workspace)
+    assert.ok(attached.includes(result.id))
+    assert.equal(String(result.header.id), String(result.id))
+    assert.equal(result.header.isSeeded, false)
+    assert.equal(result.header.cwd, CWD)
+    assert.equal(result.header.delegationDepth, 0)
+
+    const listed = await persistence.list()
+    assert.equal(listed.filter((entry) => String(entry.header.id) === String(result.id)).length, 1)
+    const stored = await readBack(persistence, result.id)
+    assert.equal(stored.events.length, result.stats.outputEventCount)
+    assert.doesNotThrow(() =>
+      restoreReleasedV4Artifact(
+        { header: stored.header, events: stored.events, inheritedEventCount: stored.inheritedEventCount },
+        KNOWN_SESSION_EVENT_TYPES,
+      ),
+    )
+    const storedMessages = Session.create(
+      stored.header.id,
+      stored.events,
+      stored.header,
+      stored.inheritedEventCount,
+    ).deriveMessages()
+    assert.deepEqual(storedMessages, source.messages)
+    const storedResult = stored.events.find((event) => event.type === 'tool/result')
+    const storedBytes = Buffer.byteLength(JSON.stringify(storedResult.data.message.content), 'utf8')
+    assert.equal(storedBytes, result.stats.toolResultBytes)
+    assert.equal(storedResult.data.message.content[0].text, RESULT_TEXT)
+
+    const artifactPaths = await readdir(root, { recursive: true })
+    assert.ok(artifactPaths.some((path) => String(path).endsWith('session.v4.jsonl.zstd')))
+    assert.ok(artifactPaths.some((path) => String(path).includes(String(result.id))))
+
+    // A second invocation at the same cut reuses the stored target.
+    const again = await createSurfaceClone(dependencies, request)
+    assert.equal(again.reused, true)
+    assert.equal(String(again.id), String(result.id))
+    const listedAgain = await persistence.list()
+    assert.equal(listedAgain.filter((entry) => String(entry.header.id) === String(result.id)).length, 1)
+
+    // A second process opens the same root and reads the artifact.
+    const coldCtx = await openStore(root)
+    const cold = await readBack(coldCtx.sessionPersistence, result.id)
+    assert.equal(cold.events.length, result.stats.outputEventCount)
+    const coldMessages = Session.create(cold.header.id, cold.events, cold.header, cold.inheritedEventCount).deriveMessages()
+    assert.deepEqual(coldMessages, source.messages)
+    assert.ok((await coldCtx.sessionPersistence.list()).some((entry) => String(entry.header.id) === String(result.id)))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a failed workspace attach leaves one stored target and a retry attaches it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-attach-'))
+  try {
+    const source = basicSource('session-attach-retry')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry } = workspaceFor(source.id, { failAttach: true })
+    const dependencies = { persistence, workspaceRegistry: registry, projections: [] }
+    const request = {
+      sourceId: source.id,
+      sourceHeader: source.header,
+      sourceEvents: source.events,
+      sourceMessages: source.messages,
+      now: 1_700_000_600_000,
+    }
+
+    let failure
+    try {
+      await createSurfaceClone(dependencies, request)
+      assert.fail('expected ATTACH_FAILED')
+    } catch (error) {
+      failure = error
+    }
+    assert.ok(failure instanceof SurfaceCloneError)
+    assert.equal(failure.code, 'ATTACH_FAILED')
+    assert.match(failure.message, /attach session-clone-/)
+    const listed = await persistence.list()
+    assert.equal(listed.length, 1)
+    const storedId = listed[0].header.id
+
+    const { registry: retryRegistry, attached } = workspaceFor(source.id)
+    const attachedResult = await attachExistingClone(
+      { persistence, workspaceRegistry: retryRegistry, projections: [] },
+      storedId,
+    )
+    assert.deepEqual(attachedResult.header, listed[0].header)
+    assert.ok(attached.includes(storedId))
+
+    // Re-running the same create also reuses and attaches rather than writing a
+    // second session.
+    const retried = await createSurfaceClone(
+      { persistence, workspaceRegistry: retryRegistry, projections: [] },
+      request,
+    )
+    assert.equal(retried.reused, true)
+    assert.equal(String(retried.id), String(storedId))
+    assert.equal((await persistence.list()).length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('an existing target with a different prefix is a conflict, not a silent overwrite', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-conflict-'))
+  try {
+    const source = basicSource('session-conflict')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry } = workspaceFor(source.id)
+    const now = 1_700_000_700_000
+    const targetId = (await import('../lib/index.js')).cloneTargetId(source.id, source.events)
+    const header = {
+      version: 4,
+      id: targetId,
+      createdAt: now,
+      cwd: CWD,
+      isSeeded: false,
+      delegationDepth: 0,
+    }
+    const handle = await persistence.create(header, { inheritedEventCount: 0 })
+    try {
+      await handle.append([
+        { type: 'turn/start', seq: SessionSeq(0), time: now, data: { turn: 1 } },
+        { type: 'step/start', seq: SessionSeq(1), time: now, data: { turn: 1, step: 1 } },
+        {
+          type: 'system/message',
+          seq: SessionSeq(2),
+          time: now,
+          data: {
+            turn: 1,
+            step: 1,
+            message: { id: 'system', role: 'system', content: [], source: { kind: 'system-prompt' } },
+          },
+          surfaceOp: 'append',
+        },
+        { type: 'step/end', seq: SessionSeq(3), time: now, data: { turn: 1, step: 1 } },
+        { type: 'turn/end', seq: SessionSeq(4), time: now, data: { turn: 1, reason: { kind: 'completed' } } },
+      ])
+      await handle.flush()
+    } finally {
+      await handle.close()
+    }
+    await assert.rejects(
+      createSurfaceClone(
+        { persistence, workspaceRegistry: registry, projections: [] },
+        {
+          sourceId: source.id,
+          sourceHeader: source.header,
+          sourceEvents: source.events,
+          sourceMessages: source.messages,
+          now,
+        },
+      ),
+      (error) => error instanceof SurfaceCloneError && error.code === 'TARGET_CONFLICT',
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Command surface
+// ---------------------------------------------------------------------------
+
+test('the command previews, creates, reuses, attaches, and refuses a busy source', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-command-'))
+  try {
+    const source = basicSource('session-command')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry, attached } = workspaceFor(source.id)
+    const registered = []
+    const fakeCtx = {
+      commands: { register(definition) { registered.push(definition); return () => {} } },
+      sessions: { messageProjections: [] },
+      sessionPersistence: persistence,
+      workspaceRegistry: registry,
+      logger: { warn() {}, error() {} },
+      effect(callback) { callback() },
+      get() { return undefined },
+    }
+    apply(fakeCtx)
+    assert.equal(registered.length, 1)
+    assert.equal(registered[0].name, 'surface-clone')
+    assert.equal(registered[0].definitionId, '@zhourenke/dsh-surface-clone')
+
+    const signal = new AbortController().signal
+    const invocation = (rawInput, status = 'idle', inbox = { nextTurn: [], nextStep: [] }) => ({
+      commandId: 'command-1',
+      agent: {
+        status,
+        inbox,
+        session: {
+          id: source.id,
+          header: source.header,
+          seq: source.events.length,
+          snapshotEvents: () => source.events,
+          deriveMessages: () => source.messages,
+        },
+      },
+      rawInput,
+      attachments: [],
+      signal,
+    })
+
+    const before = (await persistence.list()).length
+    const preview = await registered[0].handler(invocation('preview'))
+    assert.equal(preview.kind, 'success')
+    assert.match(preview.text, /Preview only/)
+    assert.equal((await persistence.list()).length, before)
+
+    const created = await registered[0].handler(invocation(''))
+    assert.equal(created.kind, 'success')
+    assert.match(created.text, /^Created session-clone-/)
+    assert.equal((await persistence.list()).length, before + 1)
+
+    const reused = await registered[0].handler(invocation('apply'))
+    assert.equal(reused.kind, 'success')
+    assert.match(reused.text, /already existed/)
+    assert.equal((await persistence.list()).length, before + 1)
+
+    const targetId = (await import('../lib/index.js')).cloneTargetId(source.id, source.events)
+    const attach = await registered[0].handler(invocation(`attach ${String(targetId)}`))
+    assert.equal(attach.kind, 'success')
+    assert.match(attach.text, /^Attached session-clone-/)
+    assert.ok(attached.includes(targetId))
+
+    const busy = await registered[0].handler(invocation('', 'running'))
+    assert.equal(busy.kind, 'error')
+    assert.match(busy.text, /still running a turn/)
+
+    const pending = await registered[0].handler(
+      invocation('', 'idle', { nextTurn: [USER1], nextStep: [] }),
+    )
+    assert.equal(pending.kind, 'error')
+    assert.match(pending.text, /queued message/)
+
+    const unknown = await registered[0].handler(invocation('nonsense'))
+    assert.equal(unknown.kind, 'error')
+    assert.match(unknown.text, /Usage:/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('planning is deterministic for one cut and changes with the cut', () => {
+  const source = basicSource('session-deterministic')
+  const first = planOf(source, 'session-deterministic-a')
+  const second = planOf(source, 'session-deterministic-b')
+  assert.notEqual(String(first.header.id), String(second.header.id))
+  assert.deepEqual(
+    first.events.map((event) => ({ type: event.type, data: event.data })),
+    second.events.map((event) => ({ type: event.type, data: event.data })),
+  )
+  assert.deepEqual(foldSurface(first.events, []).nodes.length, foldSurface(second.events, []).nodes.length)
+})

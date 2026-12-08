@@ -1,0 +1,91 @@
+/**
+ * Durable creation, read-back verification, workspace attachment, and retry.
+ *
+ * This layer never calls a model and never runs a tool. It reuses the official
+ * cold-write path (`create → append → flush → close → cold read → attach`).
+ *
+ * @module @zhourenke/dsh-surface-clone/clone
+ */
+import type { Message } from '@deepseek-ai/dsh-llm';
+import { SessionLogOffset } from '@deepseek-ai/dsh-session';
+import type { SessionEvent, SessionHeader, SessionId, SessionMessageProjection } from '@deepseek-ai/dsh-session';
+import type SessionPersistence from '@deepseek-ai/dsh-session-persistence';
+import type { Workspace } from '@deepseek-ai/dsh-workspace';
+import type { AttachmentCheckerLike } from './attachments.js';
+import type { CloneStats } from './plan.js';
+/** The narrow projection-cache face used after a successful write. */
+export interface ProjectionCacheLike {
+    coldSnapshot(meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): unknown;
+}
+/** The narrow workspace-registry face used for attachment. */
+export interface WorkspaceRegistryLike {
+    list(): readonly Workspace[];
+    resolveByPath(path: string): Promise<Workspace | undefined>;
+}
+/** Host services the operation needs. */
+export interface CloneDependencies {
+    /** Durable session storage. */
+    readonly persistence: SessionPersistence;
+    /** Workspace membership registry. */
+    readonly workspaceRegistry: WorkspaceRegistryLike;
+    /** Installed message projections for the live surface. */
+    readonly projections: readonly SessionMessageProjection[];
+    /** Optional persisted-projection cache. */
+    readonly projectionCache?: ProjectionCacheLike;
+    /** Optional attachment store used to verify visible attachment references. */
+    readonly attachments?: AttachmentCheckerLike;
+    /** Optional diagnostic sink. */
+    readonly logger?: {
+        warn(message: string): void;
+    };
+}
+/** One exact source cut to write. */
+export interface CloneRequest {
+    /** Source session identity. */
+    readonly sourceId: SessionId;
+    /** Source header at the cut. */
+    readonly sourceHeader: SessionHeader;
+    /** Complete source log at the cut. */
+    readonly sourceEvents: readonly SessionEvent[];
+    /** Exact messages the source session derives at the cut. */
+    readonly sourceMessages: readonly Message[];
+    /** Cancellation for storage work. */
+    readonly signal?: AbortSignal;
+    /** Clock override for deterministic tests. */
+    readonly now?: number;
+}
+/** Result of a create-or-reuse operation. */
+export interface CloneResult {
+    /** Target session identity. */
+    readonly id: SessionId;
+    /** Stored target header. */
+    readonly header: SessionHeader;
+    /** Workspace the target was attached to. */
+    readonly workspace: Workspace;
+    /** Plan statistics. */
+    readonly stats: CloneStats;
+    /** Whether an earlier attempt already stored the target. */
+    readonly reused: boolean;
+}
+/**
+ * Create (or reuse) the deterministic clone of one source cut.
+ *
+ * Reuse is keyed by the source identity and exact cut, so a retry after a lost
+ * command result cannot create a second session. A stored target is accepted
+ * only when its event prefix is byte-identical to the plan.
+ * @param dependencies - host services.
+ * @param request - exact source cut.
+ * @returns the stored target and its workspace.
+ */
+export declare function createSurfaceClone(dependencies: CloneDependencies, request: CloneRequest): Promise<CloneResult>;
+/**
+ * Attach an already-stored clone without creating anything.
+ * @param dependencies - host services.
+ * @param id - stored target session.
+ * @param signal - optional cancellation.
+ * @returns the stored header and its workspace.
+ */
+export declare function attachExistingClone(dependencies: CloneDependencies, id: SessionId, signal?: AbortSignal): Promise<{
+    header: SessionHeader;
+    workspace: Workspace;
+}>;

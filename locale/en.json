@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Surface Clone",
+    "description": "Rebuild the current model-visible surface as a new zero-model-call session, keeping native tool pairing and full visible tool output"
+  }
+}

@@ -1,0 +1,6 @@
+# koffi ships a platform-specific prebuilt binary for this machine
+# (@koromix/koffi-win32-x64); its optional install script is not required and
+# pnpm's build-script gate would otherwise fail the install with
+# ERR_PNPM_IGNORED_BUILDS. False records that decision explicitly.
+allowBuilds:
+  koffi: false
