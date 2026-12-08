@@ -20,6 +20,7 @@ import { planSurfaceClone } from './plan.js'
 import type { ClonePlan, CloneStats } from './plan.js'
 import { preflightPlan, verifyStoredClone } from './preflight.js'
 import { cloneTargetId } from './source.js'
+import type { ToolHistorySnapshot } from './source.js'
 import { chooseCloneTitle, sourceTitleOf } from './title.js'
 
 /** The narrow projection-cache face used after a successful write. */
@@ -69,6 +70,8 @@ export interface CloneRequest {
   readonly sourceEvents: readonly SessionEvent[]
   /** Exact messages the source session derives at the cut. */
   readonly sourceMessages: readonly Message[]
+  /** Folded source tool history, required when the source has developer messages. */
+  readonly sourceToolHistory?: ToolHistorySnapshot
   /** Cancellation for storage work. */
   readonly signal?: AbortSignal
   /** Clock override for deterministic tests. */
@@ -257,6 +260,7 @@ export async function createSurfaceClone(
     // Event times are always the cut time, never the wall clock and never a
     // caller override: identical cuts must produce identical events.
     now: cutTime,
+    ...(request.sourceToolHistory === undefined ? {} : { sourceToolHistory: request.sourceToolHistory }),
     ...(title === undefined ? {} : { title }),
   })
   if (!isDeepStrictEqual(plan.sourceMessages, request.sourceMessages)) {

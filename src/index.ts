@@ -51,6 +51,7 @@ export { planSurfaceClone } from './plan.js'
 export type { ClonePlan, CloneStats, PlanInput } from './plan.js'
 export { preflightPlan, verifyStoredClone } from './preflight.js'
 export { cloneTargetId, snapshotLiveSource } from './source.js'
+export type { ToolHistorySnapshot } from './source.js'
 
 /** Plugin identity used by the bundle patch. */
 export const name = 'surface-clone'
@@ -159,6 +160,7 @@ function planLiveCut(ctx: Context, agent: LiveAgent): ClonePlan {
     targetId: cloneTargetId(source.id, source.events),
     createdAt: cutTime,
     now: cutTime,
+    ...(source.toolHistory === undefined ? {} : { sourceToolHistory: source.toolHistory }),
   })
   if (!isDeepStrictEqual(plan.sourceMessages, source.messages)) {
     throw new SurfaceCloneError(
@@ -228,6 +230,7 @@ async function execute(ctx: Context, invocation: CommandInvocation): Promise<Com
       sourceHeader: source.header,
       sourceEvents: source.events,
       sourceMessages: source.messages,
+      ...(source.toolHistory === undefined ? {} : { sourceToolHistory: source.toolHistory }),
       signal: invocation.signal,
     })
     const text = result.reused

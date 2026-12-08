@@ -10,6 +10,7 @@
 
 - 当前系统提示、用户消息、assistant 消息、工具结果按原顺序重建
 - 原生工具调用与结果保持同 step 配对，工具输出不裁剪
+- 动态工具增删（`developer/message`）连同其历史 `request/header` 一起重建，工具声明历史与源等价
 - turn/step 分组按 surface 节点原属的源位置重建，不因回合中途注入的用户消息另起 turn
 - 标准 compaction 检查点保留在它实际所在的 surface 位置
 - 被遮蔽的历史、失败尝试、重试、权限/审批、运行状态不进入目标日志
@@ -83,23 +84,25 @@ Source events omitted: 47
 
 保留：
 
-- 当前 surface 上的 system / user / assistant / tool-result 消息
+- 当前 surface 上的 system / user / developer / assistant / tool-result 消息
 - assistant 内嵌的 provider stream、usage 与 provider replay metadata
 - `tool/call` 的原始 `callId`、工具名、参数字符串
 - `tool/result` 的当前可见内容（含大结果全文）、`error` 与 `meta`
 - 标准 compaction 检查点：作为普通 user 消息放回实际 surface 位置
-- 最新 `request/header`、`model/selection`、`agent-preset/selected`、`working-directory/change`
+- `model/selection`、`agent-preset/selected`、`working-directory/change`
 - 源会话最新的 durable 标题，按原生 fork 规则追加序号
+- 动态工具增删：当前声明系列的历史 `request/header` 序列与可见 `developer/message`，按新 seq 重映射 `headerSeq`
 
 拒绝（给出具体原因，不会静默摘要或截断）：
 
 - 运行中的 turn/step、排队消息、未结束的 compaction
-- 子代理会话、含 `developer/message`（动态工具增删）的会话
+- 子代理会话
 - `image/offload`、PTC dispatch、`TOOL_NOT_STARTED` 修复结果
 - 缺失或不匹配的 tool 配对、缺失的可见附件
-- 历史工具名不在最新 `request/header` 中（无法证明工具定义等价）
+- 不携带工具增删消息的会话里，历史工具名不在最新 `request/header` 中（无法证明工具定义等价）
+- 当前声明系列里的工具增删消息已被 compaction 遮蔽，且其后没有新请求重新开始声明系列（折叠出的工具历史与源不一致）
 
-`developer/message` 不是普通聊天文本，而是模型可见的增量工具变更记录：其中的 `tool-addition` 块绑定到历史上的某个 `request/header`，`tool-removal` 块也会改变模型当时可见的工具表。本版只发射一个最新 header，无法在不改变模型可见工具表的前提下重映射这些历史引用；静默丢弃它们会让目标看起来正常、实际却和源会话不同，因此选择明确拒绝。要支持这类会话，需要重放整段 header 序列并逐点校验工具调用所属的 header，这属于后续版本。
+含 `developer/message`（动态工具增删）的会话现在会被忠实重建。`tool-addition` 块绑定到历史上的某个 `request/header`，因此本版会把该会话当前工具声明系列的 header 一起复制，逐条重映射 `headerSeq`，并在写盘前用宿主折叠出的 `toolHistory()` 与源会话逐项比对：一致才继续，不一致就明确拒绝。被 compaction 遮蔽的旧系列变更不进入目标，因为它们早已被后续系列的 reset 清除；只有“改动发生在本系列、却已被遮蔽”的这种情况无法证明等价，会得到 `UNSUPPORTED_TOOL_HISTORY`。
 
 ## 已知限制
 
@@ -128,7 +131,7 @@ node -e "const fs=require('fs'),z=require('zlib'); const p=process.argv[1]; fs.w
 pnpm test
 ```
 
-测试会构建产物并运行全部用例，覆盖可见 surface 保真、原生工具配对与大结果字节比较、compaction 检查点、tool-result replacement、标题与序号、开放边界拒绝、真实 V4 校验、真实 JSONL 落盘与冷读、重试挂接、命令路径和拒绝行转发。
+测试会构建产物并运行全部用例，覆盖可见 surface 保真、原生工具配对与大结果字节比较、compaction 检查点、tool-result replacement、动态工具增删的声明系列复制与工具历史等价、标题与序号、开放边界拒绝、真实 V4 校验、真实 JSONL 落盘与冷读、重试挂接、命令路径和拒绝行转发。
 
 ## 配置
 

@@ -56,6 +56,22 @@ export function preflightPlan(plan: ClonePlan): void {
       `The candidate log derives ${messages.length} message(s), but the source surface has ${plan.sourceMessages.length} (or their content differs).`,
     )
   }
+  // A session that told the model about tool changes must fold to exactly the
+  // same declaration history the source would project on its next request.
+  // Compaction can shadow a tool-change message before its series restarts; a
+  // candidate that silently loses such an update would change the tool catalog.
+  if (plan.sourceToolHistory !== undefined && !isDeepStrictEqual(session.toolHistory(), plan.sourceToolHistory)) {
+    throw new SurfaceCloneError(
+      'UNSUPPORTED_TOOL_HISTORY',
+      'The candidate log folds a different tool-declaration history than the source session, typically because a tool-change message in the current series was shadowed by compaction before a new request restarted the series. Strict mode refuses a clone whose next request could offer a different tool catalog. Nothing was written.',
+    )
+  }
+  if (plan.sourceRequestHeader !== undefined && !isDeepStrictEqual(session.requestHeader(), plan.sourceRequestHeader)) {
+    throw new SurfaceCloneError(
+      'UNSUPPORTED_TOOL_HISTORY',
+      'The candidate log ends with a different request envelope than the source session. Strict mode refuses a clone that would resume on another model configuration.',
+    )
+  }
   try {
     restoreReleasedV4Artifact(asV4Artifact(plan.header, plan.events, 0), KNOWN_SESSION_EVENT_TYPES)
   } catch (error) {

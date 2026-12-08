@@ -35,6 +35,8 @@ export function formatStats(stats: CloneStats): string {
     `Tool results: ${stats.toolResultCount} (${formatBytes(stats.toolResultBytes)})`,
     `Source events omitted: ${stats.sourceDroppedEventCount}`,
     ...(stats.checkpointCount > 0 ? [`Compaction checkpoints: ${stats.checkpointCount}`] : []),
+    ...(stats.developerMessageCount > 0 ? [`Tool-change messages: ${stats.developerMessageCount}`] : []),
+    ...(stats.requestHeaderCount > 1 ? [`Historical request headers: ${stats.requestHeaderCount}`] : []),
   ].join('\n')
 }
 

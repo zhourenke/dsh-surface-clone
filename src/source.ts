@@ -11,6 +11,22 @@ import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import { SurfaceCloneError } from './errors.js'
 
+/**
+ * The tool-declaration history a session projects into its next request.
+ *
+ * `tools` is the declaration series baseline and `updates` are the developer
+ * messages that introduced later definitions. The host folds this from request
+ * headers and developer messages; a clone that reproduces it presents the same
+ * tool catalog to the model on continuation.
+ */
+export interface ToolHistorySnapshot {
+  readonly tools: readonly unknown[]
+  readonly updates: readonly {
+    readonly messageId: string
+    readonly additions: readonly unknown[]
+  }[]
+}
+
 /** The narrow live-session face this plugin reads. */
 export interface LiveSession {
   readonly id: SessionIdType
@@ -21,6 +37,8 @@ export interface LiveSession {
   snapshotEvents(): readonly SessionEvent[]
   /** Current model-visible messages. */
   deriveMessages(): Message[]
+  /** Folded tool-declaration history, when this host exposes it. */
+  toolHistory?(): ToolHistorySnapshot
 }
 
 /** The narrow live-agent face this plugin reads. */
@@ -44,6 +62,8 @@ export interface SourceSnapshot {
   readonly header: SessionHeader
   readonly events: readonly SessionEvent[]
   readonly messages: readonly Message[]
+  /** Folded tool history, when the live session exposes it. */
+  readonly toolHistory?: ToolHistorySnapshot
 }
 
 /**
@@ -69,11 +89,13 @@ export function snapshotLiveSource(agent: LiveAgent): SourceSnapshot {
     )
   }
   const events = agent.session.snapshotEvents()
+  const toolHistory = agent.session.toolHistory?.()
   return {
     id: agent.session.id,
     header: agent.session.header,
     events,
     messages: agent.session.deriveMessages(),
+    ...(toolHistory === undefined ? {} : { toolHistory }),
   }
 }
 
@@ -96,9 +118,6 @@ export function assertSupportedSource(header: SessionHeader, events: readonly Se
       'The source session has no working directory, so the clone could not be attached to a workspace.',
     )
   }
-  const developerMessages = events.filter(
-    (event) => event.type === 'developer/message' && event.ignorable !== true,
-  ).length
   for (const event of events) {
     // Plugin event types may not be present in this package's compile-time
     // SessionEventMap, so compare the durable type string, not the union.
@@ -123,12 +142,6 @@ export function assertSupportedSource(header: SessionHeader, events: readonly Se
           'This session contains a fork-generated TOOL_NOT_STARTED repair result. Strict mode refuses to fabricate its tool call.',
         )
       }
-    }
-    if (type === 'developer/message' && event.ignorable !== true) {
-      throw new SurfaceCloneError(
-        'UNSUPPORTED_DEVELOPER_MESSAGE',
-        `This session carries ${developerMessages} model-visible developer tool-change message(s). Their tool-addition blocks are bound to historical request headers, while this release emits a single current header; dropping them would silently change the tool catalog the model sees, so strict mode refuses instead of producing a subtly different session.`,
-      )
     }
   }
 }

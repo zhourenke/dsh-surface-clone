@@ -13,6 +13,7 @@ import type SessionPersistence from '@deepseek-ai/dsh-session-persistence';
 import type { Workspace } from '@deepseek-ai/dsh-workspace';
 import type { AttachmentCheckerLike } from './attachments.js';
 import type { CloneStats } from './plan.js';
+import type { ToolHistorySnapshot } from './source.js';
 /** The narrow projection-cache face used after a successful write. */
 export interface ProjectionCacheLike {
     coldSnapshot(meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): unknown;
@@ -58,6 +59,8 @@ export interface CloneRequest {
     readonly sourceEvents: readonly SessionEvent[];
     /** Exact messages the source session derives at the cut. */
     readonly sourceMessages: readonly Message[];
+    /** Folded source tool history, required when the source has developer messages. */
+    readonly sourceToolHistory?: ToolHistorySnapshot;
     /** Cancellation for storage work. */
     readonly signal?: AbortSignal;
     /** Clock override for deterministic tests. */

@@ -6,6 +6,21 @@
  */
 import type { Message, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session';
+/**
+ * The tool-declaration history a session projects into its next request.
+ *
+ * `tools` is the declaration series baseline and `updates` are the developer
+ * messages that introduced later definitions. The host folds this from request
+ * headers and developer messages; a clone that reproduces it presents the same
+ * tool catalog to the model on continuation.
+ */
+export interface ToolHistorySnapshot {
+    readonly tools: readonly unknown[];
+    readonly updates: readonly {
+        readonly messageId: string;
+        readonly additions: readonly unknown[];
+    }[];
+}
 /** The narrow live-session face this plugin reads. */
 export interface LiveSession {
     readonly id: SessionIdType;
@@ -16,6 +31,8 @@ export interface LiveSession {
     snapshotEvents(): readonly SessionEvent[];
     /** Current model-visible messages. */
     deriveMessages(): Message[];
+    /** Folded tool-declaration history, when this host exposes it. */
+    toolHistory?(): ToolHistorySnapshot;
 }
 /** The narrow live-agent face this plugin reads. */
 export interface LiveAgent {
@@ -37,6 +54,8 @@ export interface SourceSnapshot {
     readonly header: SessionHeader;
     readonly events: readonly SessionEvent[];
     readonly messages: readonly Message[];
+    /** Folded tool history, when the live session exposes it. */
+    readonly toolHistory?: ToolHistorySnapshot;
 }
 /**
  * Capture one exact live cut after proving the agent is settled.

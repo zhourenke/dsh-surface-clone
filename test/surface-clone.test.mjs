@@ -31,6 +31,7 @@ import {
 
 const CWD = 'C:/tmp/surface-clone-workspace'
 const TOOLS = [{ name: 'read', description: 'read a file', parameters: { type: 'object', properties: {} } }]
+const TOOL_OTHER = { name: 'other', description: 'another tool', parameters: { type: 'object', properties: {} } }
 
 /** Deterministic clock and per-fixture event builder. */
 function fixture() {
@@ -80,6 +81,13 @@ const ASSISTANT2 = {
   source: { kind: 'model', provider: 'provider-a', model: 'model-a' },
   content: [{ type: 'text', text: 'finished' }],
 }
+/** A second assistant turn used when a fixture needs two consecutive replies. */
+const ASSISTANT_B = {
+  id: 'msg-assistant-b',
+  role: 'assistant',
+  source: { kind: 'model', provider: 'provider-a', model: 'model-a' },
+  content: [{ type: 'text', text: 'acknowledged' }],
+}
 const RESULT_TEXT = '摘要：文件包含中文和多字节字符。'.repeat(4096)
 const TOOL_RESULT = {
   id: 'msg-tool-1',
@@ -127,8 +135,50 @@ function planOf(source, target = 'session-target', title = undefined) {
     targetId: SessionId(target),
     createdAt: 1_700_000_100_000,
     now: 1_700_000_100_000,
+    ...(source.toolHistory === undefined ? {} : { sourceToolHistory: source.toolHistory }),
     ...(title === undefined ? {} : { title }),
   })
+}
+
+/** Capture the derived messages and tool history the host would fold at this cut. */
+function capturedSource(id, header, events) {
+  const session = Session.create(header.id, events, header)
+  return {
+    id: header.id,
+    header,
+    events,
+    messages: session.deriveMessages(),
+    toolHistory: session.toolHistory(),
+  }
+}
+
+/** A settled turn whose second request introduced one tool through a developer message. */
+function toolChangeSource(id = 'session-tool-change') {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: [...TOOLS, TOOL_OTHER] },
+    reason: 'change',
+  })
+  const developer = {
+    id: 'msg-developer-add',
+    role: 'developer',
+    source: { kind: 'tool-registry' },
+    content: [{ type: 'tool-addition', toolName: 'other' }],
+  }
+  f.add('developer/message', { turn: 1, step: 1, message: developer, headerSeq: SessionSeq(6) }, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT_B, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  return capturedSource(id, f.header(id), f.events)
 }
 
 function assertCode(fn, code) {
@@ -281,6 +331,209 @@ test('a compaction checkpoint is preserved in surface position and shadowed hist
   assert.equal(clonedCheckpoint.sourceEventSeqs, undefined)
 })
 
+test('a tool-declaration series is reproduced and the developer message keeps its binding', () => {
+  const source = toolChangeSource()
+  const plan = planOf(source, 'session-tool-change-clone')
+  preflightPlan(plan)
+
+  assert.deepEqual(plan.sourceMessages, source.messages)
+  assert.equal(plan.stats.developerMessageCount, 1)
+  assert.equal(plan.stats.requestHeaderCount, 2)
+  const cloned = plan.events.find((event) => event.type === 'developer/message')
+  assert.equal(cloned.data.message.id, 'msg-developer-add')
+  assert.equal(cloned.data.message.role, 'developer')
+  assert.deepEqual(cloned.data.message.content, [{ type: 'tool-addition', toolName: 'other' }])
+  const boundHeader = plan.events[cloned.data.headerSeq]
+  assert.equal(boundHeader.type, 'request/header')
+  assert.ok(boundHeader.seq < cloned.seq)
+  assert.ok(boundHeader.data.header.tools.some((tool) => tool.name === 'other'))
+
+  const created = Session.create(plan.header.id, plan.events, plan.header)
+  assert.deepEqual(created.toolHistory(), source.toolHistory)
+})
+
+test('a removal-only developer message travels without a header binding', () => {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: [...TOOLS, TOOL_OTHER] },
+    reason: 'initial',
+  })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'change',
+  })
+  const removal = {
+    id: 'msg-developer-remove',
+    role: 'developer',
+    source: { kind: 'tool-registry' },
+    content: [{ type: 'tool-removal', toolName: 'other' }],
+  }
+  f.add('developer/message', { turn: 1, step: 1, message: removal }, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT_B, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  const header = f.header('session-tool-removal')
+  const source = capturedSource('session-tool-removal', header, f.events)
+  const plan = planOf(source, 'session-tool-removal-clone')
+  preflightPlan(plan)
+  assert.deepEqual(plan.sourceMessages, source.messages)
+  const cloned = plan.events.find((event) => event.type === 'developer/message')
+  assert.equal(cloned.data.headerSeq, undefined)
+  const created = Session.create(plan.header.id, plan.events, plan.header)
+  assert.deepEqual(created.toolHistory(), source.toolHistory)
+})
+
+test('a tool-change source without its folded history is refused', () => {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  const removal = {
+    id: 'msg-developer-remove',
+    role: 'developer',
+    source: { kind: 'tool-registry' },
+    content: [{ type: 'tool-removal', toolName: 'other' }],
+  }
+  f.add('developer/message', { turn: 1, step: 1, message: removal }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const header = f.header('session-no-history')
+  assertCode(
+    () =>
+      planSurfaceClone({
+        sourceId: header.id,
+        sourceHeader: header,
+        sourceEvents: f.events,
+        projections: [],
+        targetId: SessionId('session-no-history-clone'),
+        createdAt: 1_700_000_100_000,
+        now: 1_700_000_100_000,
+      }),
+    'UNSUPPORTED_TOOL_HISTORY',
+  )
+})
+
+test('a shadowed tool change outside the current declaration series is still provable', () => {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: [...TOOLS, TOOL_OTHER] },
+    reason: 'change',
+  })
+  const developer = {
+    id: 'msg-developer-add',
+    role: 'developer',
+    source: { kind: 'tool-registry' },
+    content: [{ type: 'tool-addition', toolName: 'other' }],
+  }
+  f.add('developer/message', { turn: 1, step: 1, message: developer, headerSeq: SessionSeq(6) }, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: [...TOOLS, TOOL_OTHER] },
+    reason: 'series',
+  })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT_B, stream: [] }, { surfaceOp: 'append' })
+  f.add('compaction/start', { compactionId: 'compaction-1', turn: 1 })
+  f.add('compaction/summary', {
+    compactionId: 'compaction-1',
+    summary: [{ type: 'text', text: 'summary' }],
+    shadowedRange: { start: 3, end: 9 },
+    shadowedSeqs: [3, 5, 7, 9],
+    shadowedTokenCount: 10,
+    provider: 'provider-a',
+    model: 'model-a',
+  })
+  const checkpoint = {
+    id: 'msg-checkpoint',
+    role: 'user',
+    content: [{ type: 'text', text: '[compacted]' }],
+    source: { kind: 'compact-checkpoint', compactionId: 'compaction-1' },
+  }
+  f.add('user/message', checkpoint, {
+    surfaceOp: { op: 'replace', startSeq: SessionSeq(3), endSeq: SessionSeq(9) },
+    sourceEventSeqs: [SessionSeq(3), SessionSeq(5), SessionSeq(7), SessionSeq(9)],
+  })
+  f.add('compaction/end', { compactionId: 'compaction-1', turn: 1 })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  const header = f.header('session-shadowed-series')
+  const source = capturedSource('session-shadowed-series', header, f.events)
+  const plan = planOf(source, 'session-shadowed-series-clone')
+  preflightPlan(plan)
+  assert.deepEqual(plan.sourceMessages, source.messages)
+  assert.equal(plan.stats.developerMessageCount, 0)
+  const created = Session.create(plan.header.id, plan.events, plan.header)
+  assert.deepEqual(created.toolHistory(), source.toolHistory)
+})
+
+test('a shadowed tool change inside the live series is refused', () => {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: [...TOOLS, TOOL_OTHER] },
+    reason: 'change',
+  })
+  const developer = {
+    id: 'msg-developer-add',
+    role: 'developer',
+    source: { kind: 'tool-registry' },
+    content: [{ type: 'tool-addition', toolName: 'other' }],
+  }
+  f.add('developer/message', { turn: 1, step: 1, message: developer, headerSeq: SessionSeq(6) }, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT_B, stream: [] }, { surfaceOp: 'append' })
+  f.add('compaction/start', { compactionId: 'compaction-1', turn: 1 })
+  f.add('compaction/summary', {
+    compactionId: 'compaction-1',
+    summary: [{ type: 'text', text: 'summary' }],
+    shadowedRange: { start: 3, end: 7 },
+    shadowedSeqs: [3, 5, 7],
+    shadowedTokenCount: 10,
+    provider: 'provider-a',
+    model: 'model-a',
+  })
+  const checkpoint = {
+    id: 'msg-checkpoint',
+    role: 'user',
+    content: [{ type: 'text', text: '[compacted]' }],
+    source: { kind: 'compact-checkpoint', compactionId: 'compaction-1' },
+  }
+  f.add('user/message', checkpoint, {
+    surfaceOp: { op: 'replace', startSeq: SessionSeq(3), endSeq: SessionSeq(7) },
+    sourceEventSeqs: [SessionSeq(3), SessionSeq(5), SessionSeq(7)],
+  })
+  f.add('compaction/end', { compactionId: 'compaction-1', turn: 1 })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  const header = f.header('session-shadowed-live')
+  const source = capturedSource('session-shadowed-live', header, f.events)
+  const plan = planOf(source, 'session-shadowed-live-clone')
+  assertCode(() => preflightPlan(plan), 'UNSUPPORTED_TOOL_HISTORY')
+})
+
 test('a tool-result replacement contributes its current visible content, not the shadowed original', () => {
   const f = fixture()
   const original = {
@@ -377,30 +630,10 @@ test('a missing tool call, missing result, and mismatched pair are refused', () 
   assertCode(() => planOf(mismatch, 'session-mismatch-clone'), 'TOOL_CALL_MISMATCH')
 })
 
-test('subagent sessions, developer messages, image offload, and missing historical tool definitions are refused', () => {
+test('subagent sessions, image offload, and missing historical tool definitions are refused', () => {
   const subagent = basicSource('session-subagent')
   subagent.header = { ...subagent.header, origin: 'subagent', delegationDepth: 1 }
   assertCode(() => planOf(subagent, 'session-subagent-clone'), 'SOURCE_SUBAGENT')
-
-  const developer = basicSource('session-developer')
-  developer.events.splice(5, 0, {
-    type: 'developer/message',
-    seq: SessionSeq(5),
-    time: 1_700_000_300_000,
-    data: {
-      turn: 1,
-      step: 1,
-      message: {
-        id: 'msg-developer',
-        role: 'developer',
-        source: { kind: 'agent' },
-        content: [{ type: 'text', text: 'developer context' }],
-      },
-    },
-    surfaceOp: 'append',
-  })
-  developer.events = developer.events.map((event, index) => ({ ...event, seq: SessionSeq(index) }))
-  assertCode(() => planOf(developer, 'session-developer-clone'), 'UNSUPPORTED_DEVELOPER_MESSAGE')
 
   const offload = basicSource('session-offload')
   offload.events.push({
@@ -451,12 +684,14 @@ test('visible attachments are checked before writing', async () => {
 
 test('the source must be idle with an empty inbox', () => {
   const source = basicSource()
+  const toolHistory = { tools: TOOLS, updates: [] }
   const session = {
     id: source.id,
     header: source.header,
     seq: source.events.length,
     snapshotEvents: () => source.events,
     deriveMessages: () => source.messages,
+    toolHistory: () => toolHistory,
   }
   assertCode(
     () => snapshotLiveSource({ status: 'running', inbox: { nextTurn: [], nextStep: [] }, session }),
@@ -469,6 +704,7 @@ test('the source must be idle with an empty inbox', () => {
   const captured = snapshotLiveSource({ status: 'idle', inbox: { nextTurn: [], nextStep: [] }, session })
   assert.deepEqual(captured.messages, source.messages)
   assert.equal(captured.events.length, source.events.length)
+  assert.deepEqual(captured.toolHistory, toolHistory)
 })
 
 // ---------------------------------------------------------------------------
@@ -582,6 +818,44 @@ test('writes a real V4 JSONL artifact, cold-reads it, and reuses it on retry', a
     const coldMessages = Session.create(cold.header.id, cold.events, cold.header, cold.inheritedEventCount).deriveMessages()
     assert.deepEqual(coldMessages, source.messages)
     assert.ok((await coldCtx.sessionPersistence.list()).some((entry) => String(entry.header.id) === String(result.id)))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a tool-change clone round-trips through the real V4 JSONL backend', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-tools-'))
+  try {
+    const source = toolChangeSource('session-tool-change-durable')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry } = workspaceFor(source.id)
+    const dependencies = { persistence, workspaceRegistry: registry, projections: [] }
+    const result = await createSurfaceClone(dependencies, {
+      sourceId: source.id,
+      sourceHeader: source.header,
+      sourceEvents: source.events,
+      sourceMessages: source.messages,
+      sourceToolHistory: source.toolHistory,
+      now: 1_700_000_700_000,
+    })
+    const stored = await readBack(persistence, result.id)
+    const restored = Session.create(stored.header.id, stored.events, stored.header, stored.inheritedEventCount)
+    assert.deepEqual(restored.deriveMessages(), source.messages)
+    assert.deepEqual(restored.toolHistory(), source.toolHistory)
+
+    // Re-running the exact cut reuses the stored target instead of writing a
+    // second log with a different declaration series.
+    const again = await createSurfaceClone(dependencies, {
+      sourceId: source.id,
+      sourceHeader: source.header,
+      sourceEvents: source.events,
+      sourceMessages: source.messages,
+      sourceToolHistory: source.toolHistory,
+      now: 1_700_000_700_000,
+    })
+    assert.equal(again.reused, true)
+    assert.equal(String(again.id), String(result.id))
   } finally {
     await rm(root, { recursive: true, force: true })
   }

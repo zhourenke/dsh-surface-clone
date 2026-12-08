@@ -14,9 +14,9 @@
 | 文件 | 职责 |
 |---|---|
 | `src/index.ts` | 插件入口、`/surface-clone` 命令、`preview/apply/attach` 解析、`apply()` 注册 |
-| `src/source.ts` | 活的切点快照、settled 检查、unsupported 事件检查、有效状态提取、确定性目标 id |
-| `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息与工具配对 |
-| `src/preflight.ts` | 写盘前双重宿主校验 + 写后冷读复验 |
+| `src/source.ts` | 活的切点快照（含 `toolHistory()`）、settled 检查、unsupported 事件检查、有效状态提取、确定性目标 id |
+| `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息、工具配对与工具声明系列 |
+| `src/preflight.ts` | 写盘前双重宿主校验（含 `toolHistory()`/`requestHeader()` 等价）+ 写后冷读复验 |
 | `src/clone.ts` | 持久化编排、幂等复用、工作区挂接、挂接失败重试 |
 | `src/title.ts` | 源 durable 标题读取、fork 序号递增、避开已占用标题 |
 | `src/attachments.ts` | 可见附件在宿主机文件上的可达性检查 |
@@ -44,6 +44,8 @@ turn/end {kind:'completed'}
 [session/title]           log-only, 源标题 + fork 序号，source: user
 ```
 
+含 `developer/message` 的源改用“声明系列”形状：从源日志最后一个声明系列 reset 点（`reason: 'series'` 或 `startsSeries`）起的每个 `request/header` 都以 log-only 复制，可见的 `developer/message` 按 surface 位置重发射，并把 `headerSeq` 重映射到复制出的 header。第一个复制出的 header 的 `reason` 改写为 `initial`，因为目标是一段新对话。header 与 developer message 之间的相对顺序按源日志位置锚定，而不是按 surface 位置：replacement 之后的 surface 节点 seq 不单调，但折叠工具历史只关心这两类事件之间的先后。
+
 规划器按 surface 节点顺序遍历，规则：
 
 - `system` 必须是第一个 surface 节点；否则先插一条空 system 保护头。空 system 不产生模型消息。
@@ -65,10 +67,13 @@ turn/end {kind:'completed'}
 
 ## 5. 有效状态与工具定义
 
-- 复制最新的 `request/header`（provider/model/reasoning/sampling/tools）。目标的 `modelSelection` 投影会由该 header 得到 `lastUsed`，从而按源模型路由继续。
+- 不含 `developer/message` 的源只复制最新 `request/header`（provider/model/reasoning/sampling/tools）。目标的 `modelSelection` 投影会由该 header 得到 `lastUsed`，从而按源模型路由继续。
+- 含 `developer/message` 的源复制整个当前声明系列：最后一个 reset 点之后的所有 `request/header`，加上这些可见 developer message 所引用的历史 header。这样目标折叠出的 `toolHistory()` 与源逐项相等，下一次请求的 provider 工具声明与 developer 消息过滤结果也一致。
+- 折叠等价由宿主自己证明：`Session.create(candidate).toolHistory()` 与源会话 `toolHistory()` 深等，且 `requestHeader()` 与源最新 header 深等；任一不等就拒绝。`sourceToolHistory` 由 `LiveSession.toolHistory()` 提供，缺失时含工具增删的源直接拒绝，因为无法证明等价。
+- 被 compaction 遮蔽的 developer message 不进入目标。若它属于更早的声明系列，后续 reset 已经清除其 update，折叠结果不受影响；若它仍属于当前系列（遮蔽后没有新请求重置系列），源与目标的折叠结果必然不同，因此明确拒绝 `UNSUPPORTED_TOOL_HISTORY`。
 - 若源在最后一个 header 之后还有 pending `model/selection`，一并复制，目标的 `next` 选择与源保持一致。
 - `agent-preset/selected` 与 `working-directory/change` 一并复制；header 的 `agentPreset` 取有效预设。
-- 历史工具名必须都能在最新 header 的 `tools` 中找到；否则拒绝 `UNSUPPORTED_TOOL_HISTORY`。原因：目标只带一个 header，无法证明历史工具定义与源 `toolHistory()` 等价。
+- 不含 developer message 的源仍检查历史工具名都能在最新 header 的 `tools` 中找到；含 developer message 的源由折叠等价替代该检查，因为退役工具可能合法地只存在于更早的声明系列。
 - 不复制 `request/context`；它是路由元数据，恢复后由目标重新解析。
 
 ## 6. 幂等与重试
@@ -124,7 +129,8 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - 无 system 头的空保护头
 - 标准 compaction replacement：检查点位置、shadowed 历史不进入目标
 - tool-result replacement：当前可见内容而非旧版本
-- 危险边界：开放 step、开放 turn、开放 compaction、缺 call、缺 result、call 参数不匹配、子代理、developer message、image offload、历史工具定义缺失、附件缺失、busy/inbox 非空
+- 危险边界：开放 step、开放 turn、开放 compaction、缺 call、缺 result、call 参数不匹配、子代理、image offload、历史工具定义缺失、附件缺失、busy/inbox 非空
+- 工具增删：声明系列 header 复制与 `headerSeq` 重映射、`toolHistory()` 深等、只删除型消息不带 `headerSeq`、缺折叠历史拒绝、被遮蔽且已 reset 的旧系列仍可证、当前系列被遮蔽拒绝
 - 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突
 - 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
 - 命令路径：preview 不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
@@ -144,7 +150,7 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 | 普通多轮（无 compaction） | 286 | 103 | 56 / 56（584,021 字节） | `plan` 消息深等、V4 preflight 通过、真实 JSONL 写盘 + 冷读消息深等 |
 | 普通多轮（当前增长到 499 事件） | 499 | 147 | 75 / 75（649,208 字节） | 标题事件加入后 V4 preflight 通过、消息深等、目标 305 事件 / 4 turns / 36 steps |
 | 含标准 compaction | 534 | 78 | 36 / 36（37,724 字节） | 1 个 checkpoint 保留、消息深等、V4 preflight 通过、真实 JSONL 写盘 + 冷读消息深等 |
-| 含动态工具增删的长会话 | 6,054 | 340 | — | 按设计拒绝：`UNSUPPORTED_DEVELOPER_MESSAGE` |
+| 含动态工具增删的长会话 | 6,054 | 340 | — | 通过：1 个可见 developer message、33 个工具、`toolHistory()` 深等、V4 preflight 通过 |
 
 真实日志测试脚本不进入仓库（依赖本机 session 路径）；可重复的合成用例在 `test/surface-clone.test.mjs`。
 
@@ -175,5 +181,5 @@ node -e "…evaluatePluginCompatibility…"
 
 - **Web 操作入口**：把 `createSurfaceClone` / `attachExistingClone` 包进有会话访问校验的 Host 操作，前端只提交源 id、预览时的会话游标与操作 id；操作 id 可按源 cut 去重（当前目标 id 已按 cut 确定性生成）。
 - **更多 log-only 状态**：todo、goal、plan、子代理目录。复制前要逐个确认其事件不引用旧 seq，且目标投影不会因此矛盾。
-- **动态工具增删**：需要把历史 `request/header` 与 `developer/message` 按新 seq 重映射，并证明目标 `toolHistory()` 与源一致。
+- **当前系列内被遮蔽的工具增删**：需要一种不进入 surface 的 log-only 表示来携带 update，或者证明源的下一次请求也会走同样的 fallback。当前一律拒绝。
 - **image/offload**：需要把当前投影后的 `offloaded: true` 块物化进目标消息，或重新放回 offload 决策并重映射 `targets[].seq`；两条路都要额外验收。

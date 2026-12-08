@@ -6,7 +6,8 @@
  * @module @zhourenke/dsh-surface-clone/plan
  */
 import type { Message } from '@deepseek-ai/dsh-llm';
-import type { SessionEvent, SessionHeader, SessionId as SessionIdType, SessionMessageProjection, SurfaceFoldResult } from '@deepseek-ai/dsh-session';
+import type { EpochHeader, SessionEvent, SessionHeader, SessionId as SessionIdType, SessionMessageProjection, SurfaceFoldResult } from '@deepseek-ai/dsh-session';
+import type { ToolHistorySnapshot } from './source.js';
 /** Observable size and composition of one planned clone. */
 export interface CloneStats {
     /** Events in the source log at the cut. */
@@ -29,6 +30,10 @@ export interface CloneStats {
     readonly toolResultBytes: number;
     /** Compaction checkpoints preserved as ordinary user messages. */
     readonly checkpointCount: number;
+    /** Historical `request/header` events copied so the tool history folds identically. */
+    readonly requestHeaderCount: number;
+    /** Model-visible developer tool-change messages copied. */
+    readonly developerMessageCount: number;
 }
 /** Complete candidate for one target session. */
 export interface ClonePlan {
@@ -40,6 +45,10 @@ export interface ClonePlan {
     readonly sourceMessages: readonly Message[];
     /** Source surface fold used to build the candidate. */
     readonly sourceSurface: SurfaceFoldResult;
+    /** Source tool history the candidate must reproduce, when one was supplied. */
+    readonly sourceToolHistory?: ToolHistorySnapshot;
+    /** Latest source request envelope, when the source has one. */
+    readonly sourceRequestHeader?: EpochHeader;
     /** Durable title appended to the target, when one is planned. */
     readonly title?: string;
     /** Plan statistics. */
@@ -63,6 +72,8 @@ export interface PlanInput {
     readonly now?: number;
     /** Durable title to append, usually the source title plus a fork sequence. */
     readonly title?: string;
+    /** Folded source tool history used to prove the candidate is equivalent. */
+    readonly sourceToolHistory?: ToolHistorySnapshot;
 }
 /**
  * Build one candidate log from the current source surface.

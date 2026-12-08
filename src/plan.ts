@@ -36,6 +36,7 @@ import {
   assertSupportedSource,
   effectiveState,
 } from './source.js'
+import type { ToolHistorySnapshot } from './source.js'
 
 /** Observable size and composition of one planned clone. */
 export interface CloneStats {
@@ -59,6 +60,10 @@ export interface CloneStats {
   readonly toolResultBytes: number
   /** Compaction checkpoints preserved as ordinary user messages. */
   readonly checkpointCount: number
+  /** Historical `request/header` events copied so the tool history folds identically. */
+  readonly requestHeaderCount: number
+  /** Model-visible developer tool-change messages copied. */
+  readonly developerMessageCount: number
 }
 
 /** Complete candidate for one target session. */
@@ -71,6 +76,10 @@ export interface ClonePlan {
   readonly sourceMessages: readonly Message[]
   /** Source surface fold used to build the candidate. */
   readonly sourceSurface: SurfaceFoldResult
+  /** Source tool history the candidate must reproduce, when one was supplied. */
+  readonly sourceToolHistory?: ToolHistorySnapshot
+  /** Latest source request envelope, when the source has one. */
+  readonly sourceRequestHeader?: EpochHeader
   /** Durable title appended to the target, when one is planned. */
   readonly title?: string
   /** Plan statistics. */
@@ -95,6 +104,8 @@ export interface PlanInput {
   readonly now?: number
   /** Durable title to append, usually the source title plus a fork sequence. */
   readonly title?: string
+  /** Folded source tool history used to prove the candidate is equivalent. */
+  readonly sourceToolHistory?: ToolHistorySnapshot
 }
 
 /**
@@ -135,6 +146,17 @@ function contentBytes(message: Message): number {
 export function planSurfaceClone(input: PlanInput): ClonePlan {
   assertSupportedSource(input.sourceHeader, input.sourceEvents)
   assertSettledSource(input.sourceEvents)
+  // Developer tool-change messages are reproduced against historical request
+  // headers. Their correctness hinges on the folded tool-declaration history,
+  // so a cut that carries one is only admissible when the live session exposed
+  // that history for comparison.
+  const hasToolChangeMessages = input.sourceEvents.some((event) => event.type === 'developer/message')
+  if (hasToolChangeMessages && input.sourceToolHistory === undefined) {
+    throw new SurfaceCloneError(
+      'UNSUPPORTED_TOOL_HISTORY',
+      'The source session carries developer tool-change messages, but its folded tool history was not supplied, so strict mode cannot prove the clone would present the same tool catalog.',
+    )
+  }
   let sourceSurface: SurfaceFoldResult
   try {
     sourceSurface = foldSurface(input.sourceEvents, input.projections)
@@ -320,21 +342,93 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     synthesized += 1
   }
 
-  let headerEmitted = false
   let toolCallCount = 0
   let toolResultCount = 0
   let toolResultBytes = 0
   let checkpointCount = 0
+  let requestHeaderCount = 0
+  let developerMessageCount = 0
   const usedToolNames = new Set<string>()
 
+  // Historical request headers are log-only: they never change the surface, but
+  // they are what the tool-declaration history folds from. A source that carries
+  // developer tool-change messages gets its current declaration series copied
+  // (headers from the last reset onward), so a resumed clone presents the same
+  // tool catalog to the model instead of only its latest request envelope.
+  const sourceHeaders = input.sourceEvents.filter(
+    (event): event is SessionEvent<'request/header'> => event.type === 'request/header',
+  )
+  let seriesStart = 0
+  for (const [index, event] of sourceHeaders.entries()) {
+    if (event.data.reason === 'series' || event.data.startsSeries === true) seriesStart = index
+  }
+  const referencedHeaderSeqs = new Set<number>()
+  for (const event of nodeEvents) {
+    if (event.type !== 'developer/message') continue
+    const headerSeq = (event.data as { headerSeq?: SessionSeqType }).headerSeq
+    if (headerSeq !== undefined) referencedHeaderSeqs.add(headerSeq)
+  }
+  // Copying an earlier header than the true series start is harmless (the later
+  // reset replaces the folded state), so the last explicit series marker is a
+  // safe lower bound. Headers referenced by visible developer messages are
+  // always copied, even when they belong to an earlier series.
+  const headersToCopy = hasToolChangeMessages
+    ? sourceHeaders.filter((event, index) => index >= seriesStart || referencedHeaderSeqs.has(event.seq))
+    : []
+  const logIndexOf = new Map<number, number>()
+  for (const [index, event] of input.sourceEvents.entries()) logIndexOf.set(event.seq, index)
+  // Only the order among request headers and developer messages matters to the
+  // tool-declaration fold. Surface nodes are not log-monotonic after a
+  // replacement, so headers are anchored to developer messages by log position
+  // instead of by surface position.
+  const visibleDeveloperIndices: number[] = []
+  for (const event of nodeEvents) {
+    if (event.type !== 'developer/message') continue
+    const index = logIndexOf.get(event.seq)
+    if (index !== undefined) visibleDeveloperIndices.push(index)
+  }
+  visibleDeveloperIndices.sort((left, right) => left - right)
+  const headersToEmit = headersToCopy.map((event) => {
+    const index = logIndexOf.get(event.seq) ?? 0
+    // How many visible developer messages precede this header in the log.
+    let devsBefore = 0
+    while (devsBefore < visibleDeveloperIndices.length && visibleDeveloperIndices[devsBefore]! < index) devsBefore += 1
+    return { event, devsBefore }
+  })
+  const headerSeqRemap = new Map<number, SessionSeqType>()
+  let headerCursor = 0
+  let developersEmitted = 0
+  const emitHeader = (headerEvent: SessionEvent<'request/header'>): void => {
+    const data = headerEvent.data
+    const copy = push('request/header', {
+      header: cloneJson(data.header),
+      // A clone is a new conversation: the first copied header must not claim to
+      // resume a log that does not exist.
+      reason: requestHeaderCount === 0 ? 'initial' : data.reason,
+      ...(data.startsSeries === true ? { startsSeries: true as const } : {}),
+    })
+    headerSeqRemap.set(headerEvent.seq, copy.seq)
+    copied.add(headerEvent.seq)
+    requestHeaderCount += 1
+  }
+  const emitReadyHeaders = (): void => {
+    while (headerCursor < headersToEmit.length) {
+      const entry = headersToEmit[headerCursor]
+      if (entry === undefined || entry.devsBefore > developersEmitted) break
+      emitHeader(entry.event)
+      headerCursor += 1
+    }
+  }
   const emitRequestHeader = (): void => {
-    if (headerEmitted) return
-    headerEmitted = true
+    // Tool-change sources reproduce the whole declaration series instead; this
+    // single-envelope fallback only serves sources without developer messages.
+    if (hasToolChangeMessages || requestHeaderCount > 0) return
     const headerEvent = state.requestHeader
     if (headerEvent === undefined || !KNOWN_SESSION_EVENT_TYPES.has('request/header')) return
     const data = headerEvent.data as unknown as { header: EpochHeader }
     push('request/header', { header: cloneJson(data.header), reason: 'initial' })
     copied.add(headerEvent.seq)
+    requestHeaderCount += 1
   }
 
   for (const event of nodeEvents) {
@@ -347,6 +441,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
         // turn counter forward and make the older user nodes look like a
         // backward jump.
         syncPosition(event === first ? { turn: 1, step: 1 } : sourcePositions.get(event.seq))
+        emitReadyHeaders()
         let systemMessage = event.data.message
         if (derived !== null) {
           if (derived.role !== 'system') {
@@ -367,6 +462,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
           throw new SurfaceCloneError('UNSUPPORTED_SURFACE_EVENT', 'A user surface node derived a non-user message.')
         }
         syncPosition(sourcePositions.get(event.seq))
+        emitReadyHeaders()
         const message = cloneJson(derived ?? event.data)
         pushSurface('user/message', message)
         copied.add(event.seq)
@@ -388,6 +484,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
           }
         }
         syncPosition(sourcePositions.get(event.seq))
+        emitReadyHeaders()
         emitRequestHeader()
         const message = cloneJson(derived ?? event.data.message)
         pushSurface('assistant/message', {
@@ -429,6 +526,40 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
         }
         break
       }
+      case 'developer/message': {
+        if (derived !== null && derived.role !== 'developer') {
+          throw new SurfaceCloneError(
+            'UNSUPPORTED_DEVELOPER_MESSAGE',
+            'A developer surface node derived a non-developer message.',
+          )
+        }
+        syncPosition(sourcePositions.get(event.seq))
+        emitReadyHeaders()
+        const data = event.data as { message: SessionEventMap['developer/message']['message']; headerSeq?: SessionSeqType }
+        let headerSeq: SessionSeqType | undefined
+        if (data.headerSeq !== undefined) {
+          headerSeq = headerSeqRemap.get(data.headerSeq)
+          if (headerSeq === undefined) {
+            throw new SurfaceCloneError(
+              'UNSUPPORTED_DEVELOPER_MESSAGE',
+              `The developer message at source seq ${event.seq} resolves its tool additions against request header ${data.headerSeq}, which this release does not copy. Strict mode refuses a tool catalog it cannot reproduce.`,
+            )
+          }
+        }
+        pushSurface(
+          'developer/message',
+          {
+            turn,
+            step,
+            message: cloneJson(derived ?? data.message),
+            ...(headerSeq === undefined ? {} : { headerSeq }),
+          },
+        )
+        copied.add(event.seq)
+        developerMessageCount += 1
+        developersEmitted += 1
+        break
+      }
       case 'tool/result': {
         if (!stepOpen) {
           throw new SurfaceCloneError(
@@ -436,6 +567,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
             `Tool result ${String(event.data.message.toolCallId)} appears outside an open step.`,
           )
         }
+        emitReadyHeaders()
         if (derived === null || derived.role !== 'tool') {
           throw new SurfaceCloneError('UNSUPPORTED_SURFACE_EVENT', 'A tool-result surface node derived a non-tool message.')
         }
@@ -462,6 +594,13 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
         )
     }
   }
+  // Headers that appear after the last visible node still belong inside the
+  // final turn, so flush them before the skeleton closes.
+  emitReadyHeaders()
+  // Single-envelope sources may have no assistant message to anchor the header
+  // (for example an interrupted turn); the envelope must still be present so a
+  // resumed session sees the same model configuration.
+  emitRequestHeader()
   closeTurn()
 
   if (input.title !== undefined && input.title.trim().length > 0) {
@@ -476,7 +615,11 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     synthesized += 1
   }
 
-  if (usedToolNames.size > 0 && state.requestHeader !== undefined) {
+  if (usedToolNames.size > 0 && headersToCopy.length === 0 && state.requestHeader !== undefined) {
+    // Single-envelope sources keep the historical guard: the clone carries only
+    // the latest header, so a tool the model used must still be declared there.
+    // Tool-change sources are proved by their folded history instead, where a
+    // retired tool may legitimately live in an earlier declaration series.
     const headerData = state.requestHeader.data as { header?: { tools?: unknown } }
     const tools = headerData.header?.tools
     const names = new Set<string>()
@@ -507,12 +650,17 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     toolResultCount,
     toolResultBytes,
     checkpointCount,
+    requestHeaderCount,
+    developerMessageCount,
   }
+  const sourceRequestHeader = (state.requestHeader?.data as { header?: EpochHeader } | undefined)?.header
   return {
     header,
     events,
     sourceMessages,
     sourceSurface,
+    ...(input.sourceToolHistory === undefined ? {} : { sourceToolHistory: input.sourceToolHistory }),
+    ...(sourceRequestHeader === undefined ? {} : { sourceRequestHeader }),
     ...(input.title === undefined ? {} : { title: input.title }),
     stats: {
       ...stats,
