@@ -88,12 +88,40 @@ export interface CloneResult {
     /** Whether an earlier attempt already stored the target. */
     readonly reused: boolean;
 }
+/** What applying one cut would do, proved without writing anything. */
+export interface ClonePreviewResult {
+    /** Target session identity. */
+    readonly id: SessionId;
+    /** Header the target already has, or would receive. */
+    readonly header: SessionHeader;
+    /** Workspace the target belongs to, or would belong to. */
+    readonly workspace: Workspace;
+    /** Durable title on the target, when one exists or is planned. */
+    readonly title?: string;
+    /** Plan statistics. */
+    readonly stats: CloneStats;
+    /** Whether the target is already stored for this cut. */
+    readonly reused: boolean;
+}
+/**
+ * Report what applying one source cut would do, without writing anything.
+ *
+ * This runs the same planning, preflight, attachment, workspace, and
+ * prefix-match work as a write, so a preview fails exactly where an apply would
+ * and names the same target, workspace, working directory, and title.
+ * @param dependencies - host services.
+ * @param request - exact source cut.
+ * @returns the target that would be created or reused.
+ */
+export declare function previewSurfaceClone(dependencies: CloneDependencies, request: CloneRequest): Promise<ClonePreviewResult>;
 /**
  * Create (or reuse) the deterministic clone of one source cut.
  *
  * Reuse is keyed by the source identity and exact cut, so a retry after a lost
  * command result cannot create a second session. A stored target is accepted
- * only when its event prefix is byte-identical to the plan.
+ * only when its event prefix is byte-identical to the plan. Planning and every
+ * precondition are shared with {@link previewSurfaceClone}; this function adds
+ * only the write, the cold read-back, and the workspace attachment.
  * @param dependencies - host services.
  * @param request - exact source cut.
  * @returns the stored target and its workspace.

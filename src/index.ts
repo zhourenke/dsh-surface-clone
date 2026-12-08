@@ -11,7 +11,6 @@
  * @module @zhourenke/dsh-surface-clone
  */
 
-import { isDeepStrictEqual } from 'node:util'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -20,10 +19,9 @@ import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-workspace'
-import { assertAttachments } from './attachments.js'
 import type { AttachmentCheckerLike } from './attachments.js'
-import { attachExistingClone, createSurfaceClone } from './clone.js'
-import type { ColdProjectionLike, CloneDependencies, ProjectionCacheLike } from './clone.js'
+import { attachExistingClone, createSurfaceClone, previewSurfaceClone } from './clone.js'
+import type { ColdProjectionLike, CloneDependencies, CloneRequest, ProjectionCacheLike } from './clone.js'
 import { SurfaceCloneError, errorText } from './errors.js'
 import {
   USAGE,
@@ -34,10 +32,8 @@ import {
   recoveredText,
   reusedText,
 } from './format.js'
-import { planSurfaceClone } from './plan.js'
-import type { ClonePlan } from './plan.js'
-import { preflightPlan } from './preflight.js'
-import { cloneTargetId, snapshotLiveSource } from './source.js'
+import type { CloneReport } from './format.js'
+import { snapshotLiveSource } from './source.js'
 import type { LiveAgent } from './source.js'
 import { sourceTitleOf } from './title.js'
 
@@ -45,10 +41,11 @@ export { SurfaceCloneError } from './errors.js'
 export type { SurfaceCloneErrorCode } from './errors.js'
 export { assertAttachments } from './attachments.js'
 export type { AttachmentCheckerLike } from './attachments.js'
-export { attachExistingClone, createSurfaceClone } from './clone.js'
+export { attachExistingClone, createSurfaceClone, previewSurfaceClone } from './clone.js'
 export type {
   ColdProjectionLike,
   CloneDependencies,
+  ClonePreviewResult,
   CloneRequest,
   CloneResult,
   ProjectionCacheLike,
@@ -222,29 +219,25 @@ function dependenciesOf(ctx: Context): CloneDependencies {
   }
 }
 
-/** Plan one live cut without writing anything, for `preview` and preflight. */
-function planLiveCut(ctx: Context, agent: LiveAgent): ClonePlan {
-  const source = snapshotLiveSource(agent)
-  const cutTime = source.events[source.events.length - 1]?.time ?? Date.now()
-  const plan = planSurfaceClone({
-    sourceId: source.id,
-    sourceHeader: source.header,
-    sourceEvents: source.events,
-    projections: ctx.sessions.messageProjections,
-    targetId: cloneTargetId(source.id, source.events),
-    createdAt: cutTime,
-    now: cutTime,
-    ...(source.toolHistory === undefined ? {} : { sourceToolHistory: source.toolHistory }),
-  })
-  if (!isDeepStrictEqual(plan.sourceMessages, source.messages)) {
-    throw new SurfaceCloneError(
-      'SOURCE_PROJECTION_MISMATCH',
-      'The installed message projections derive a different surface than the live source session reports. Nothing was written.',
-    )
+/** Build the shared report body from one preview or written result. */
+function reportOf(
+  sourceId: string,
+  result: {
+    readonly id: unknown
+    readonly header: SessionHeader
+    readonly workspace: { readonly title: string }
+    readonly title?: string
+    readonly stats: CloneReport['stats']
+  },
+): CloneReport {
+  return {
+    targetId: String(result.id),
+    sourceId,
+    workspaceTitle: result.workspace.title,
+    ...(result.header.cwd === undefined ? {} : { cwd: result.header.cwd }),
+    ...(result.title === undefined ? {} : { title: result.title }),
+    stats: result.stats,
   }
-  assertAttachments(plan.sourceMessages, ctx.get('attachments') as AttachmentCheckerLike | undefined)
-  preflightPlan(plan)
-  return plan
 }
 
 /** Parse `attach <id>` without accepting extra words. */
@@ -263,7 +256,10 @@ async function execute(ctx: Context, invocation: CommandInvocation): Promise<Com
     if (attachId !== undefined) {
       if (attachId.length === 0) return { kind: 'error', text: USAGE }
       const attached = await attachExistingClone(dependenciesOf(ctx), SessionId(attachId), invocation.signal)
-      return { kind: 'success', text: attachedText(String(attached.header.id), attached.workspace.title) }
+      return {
+        kind: 'success',
+        text: attachedText(String(attached.header.id), attached.workspace.title, attached.header.cwd),
+      }
     }
     if (raw === 'help' || raw === '?' || raw === '--help') {
       return { kind: 'success', text: USAGE }
@@ -293,24 +289,26 @@ async function execute(ctx: Context, invocation: CommandInvocation): Promise<Com
       })
       return { kind: 'success', text: recoveredText(line) }
     }
-    if (raw === 'preview') {
-      const plan = planLiveCut(ctx, agent)
-      return { kind: 'success', text: previewText(String(plan.header.id), plan.title, plan.stats) }
-    }
-
     const source = snapshotLiveSource(agent)
-    const result = await createSurfaceClone(dependenciesOf(ctx), {
+    const request: CloneRequest = {
       sourceId: source.id,
       sourceHeader: source.header,
       sourceEvents: source.events,
       sourceMessages: source.messages,
       ...(source.toolHistory === undefined ? {} : { sourceToolHistory: source.toolHistory }),
       signal: invocation.signal,
-    })
-    const text = result.reused
-      ? reusedText(String(result.id), result.workspace.title, result.title, result.stats)
-      : createdText(String(result.id), result.workspace.title, result.title, result.stats)
-    return { kind: 'success', text }
+    }
+    if (raw === 'preview') {
+      const preview = await previewSurfaceClone(dependenciesOf(ctx), request)
+      return {
+        kind: 'success',
+        text: previewText(reportOf(String(source.id), preview), preview.reused),
+      }
+    }
+
+    const result = await createSurfaceClone(dependenciesOf(ctx), request)
+    const report = reportOf(String(source.id), result)
+    return { kind: 'success', text: result.reused ? reusedText(report) : createdText(report) }
   } catch (error) {
     if (invocation.signal.aborted) return { kind: 'error', text: failedText('Surface clone cancelled.') }
     if (error instanceof SurfaceCloneError) return { kind: 'error', text: failedText(error.message) }

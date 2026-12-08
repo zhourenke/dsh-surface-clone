@@ -6,6 +6,10 @@
  * summary is truncated with an ellipsis and cannot be opened, which is exactly
  * how a long rejected command line used to disappear.
  *
+ * A preview and a write report the same labelled field set in the same order,
+ * so a preview reads as "everything apply would tell you, plus a notice that
+ * nothing was written". Only the first line, the outcome, differs.
+ *
  * @module @zhourenke/dsh-surface-clone/format
  */
 
@@ -31,6 +35,8 @@ export function formatStats(stats: CloneStats): string {
   return [
     `Visible surface nodes: ${stats.sourceSurfaceNodeCount}`,
     `Output events: ${stats.outputEventCount}`,
+    `Turns: ${stats.turnCount}`,
+    `Steps: ${stats.stepCount}`,
     `Tool calls: ${stats.toolCallCount}`,
     `Tool results: ${stats.toolResultCount} (${formatBytes(stats.toolResultBytes)})`,
     `Source events omitted: ${stats.sourceDroppedEventCount}`,
@@ -46,81 +52,94 @@ export function formatStats(stats: CloneStats): string {
 export const USAGE = [
   'Usage:',
   '  /surface-clone            Create or reuse the clone of the current cut',
-  '  /surface-clone preview    Show the plan without writing',
+  '  /surface-clone preview    Show what applying this cut would do, without writing',
   '  /surface-clone apply      Create or reuse the clone',
   '  /surface-clone attach <session-id>',
 ].join('\n')
 
+/** Every fact a clone result reports, in the order it is printed. */
+export interface CloneReport {
+  /** Target session identity. */
+  readonly targetId: string
+  /** Source session identity this cut was taken from. */
+  readonly sourceId: string
+  /** Workspace that owns the target, or would own it. */
+  readonly workspaceTitle: string
+  /** Working directory the target continues in, when its header carries one. */
+  readonly cwd?: string
+  /** Durable title on the target, when one exists. */
+  readonly title?: string
+  /** Plan statistics. */
+  readonly stats: CloneStats
+}
+
 /**
- * Preview text for an unwritten plan.
- * @param targetId - deterministic target identity.
- * @param title - title the new clone would receive, when known.
- * @param stats - plan statistics.
+ * Render one outcome sentence followed by the shared report body.
+ * @param outcome - first line: what happened, or what would happen.
+ * @param report - reported facts.
  * @returns a command result body.
  */
-export function previewText(targetId: string, title: string | undefined, stats: CloneStats): string {
+function reportText(outcome: string, report: CloneReport): string {
   return [
-    'Preview only; nothing was written.',
-    `Target: ${targetId}`,
-    ...(title === undefined ? [] : [`Title: ${title}`]),
-    formatStats(stats),
+    outcome,
+    `Target: ${report.targetId}`,
+    `Source: ${report.sourceId}`,
+    `Workspace: ${JSON.stringify(report.workspaceTitle)}`,
+    ...(report.cwd === undefined ? [] : [`Working directory: ${JSON.stringify(report.cwd)}`]),
+    ...(report.title === undefined ? [] : [`Title: ${report.title}`]),
+    formatStats(report.stats),
   ].join('\n')
+}
+
+/**
+ * Text for an unwritten plan.
+ *
+ * The plan already carries every check the write repeats, so the only thing a
+ * preview cannot know is whether a concurrent writer wins the race.
+ * @param report - reported facts.
+ * @param reuse - whether the target already exists for this cut.
+ * @returns a command result body.
+ */
+export function previewText(report: CloneReport, reuse: boolean): string {
+  return reportText(
+    reuse
+      ? 'Preview only; nothing was written. Applying this would reuse the session below.'
+      : 'Preview only; nothing was written. Applying this would create the session below.',
+    report,
+  )
 }
 
 /**
  * Success text for a newly written clone.
- * @param id - stored target id.
- * @param workspaceTitle - owning workspace title.
- * @param title - durable clone title, when one was written.
- * @param stats - plan statistics.
+ * @param report - reported facts.
  * @returns a command result body.
  */
-export function createdText(
-  id: string,
-  workspaceTitle: string,
-  title: string | undefined,
-  stats: CloneStats,
-): string {
-  return [
-    `Created ${id}`,
-    `Workspace: ${JSON.stringify(workspaceTitle)}`,
-    ...(title === undefined ? [] : [`Title: ${title}`]),
-    formatStats(stats),
-  ].join('\n')
+export function createdText(report: CloneReport): string {
+  return reportText('Created and attached the session below.', report)
 }
 
 /**
  * Success text for a reused clone.
- * @param id - stored target id.
- * @param workspaceTitle - owning workspace title.
- * @param title - stored clone title, when known.
- * @param stats - plan statistics.
+ * @param report - reported facts.
  * @returns a command result body.
  */
-export function reusedText(
-  id: string,
-  workspaceTitle: string,
-  title: string | undefined,
-  stats: CloneStats,
-): string {
-  return [
-    `${id} already existed for this source cut and is attached to the workspace.`,
-    `Workspace: ${JSON.stringify(workspaceTitle)}`,
-    ...(title === undefined ? [] : [`Title: ${title}`]),
-    formatStats(stats),
-  ].join('\n')
+export function reusedText(report: CloneReport): string {
+  return reportText('Reused the session below; it already existed for this source cut.', report)
 }
 
 /**
  * Success text for an attachment-only retry.
  * @param id - attached target id.
  * @param workspaceTitle - owning workspace title.
+ * @param cwd - working directory the stored session carries, when known.
  * @returns a command result body.
  */
-export function attachedText(id: string, workspaceTitle: string): string {
+export function attachedText(id: string, workspaceTitle: string, cwd?: string): string {
   return [
-    `Attached ${id}`,
+    'Attached the stored session below to its workspace.',
+    `Target: ${id}`,
     `Workspace: ${JSON.stringify(workspaceTitle)}`,
+    ...(cwd === undefined ? [] : [`Working directory: ${JSON.stringify(cwd)}`]),
   ].join('\n')
 }
 

@@ -6,6 +6,10 @@
  * summary is truncated with an ellipsis and cannot be opened, which is exactly
  * how a long rejected command line used to disappear.
  *
+ * A preview and a write report the same labelled field set in the same order,
+ * so a preview reads as "everything apply would tell you, plus a notice that
+ * nothing was written". Only the first line, the outcome, differs.
+ *
  * @module @zhourenke/dsh-surface-clone/format
  */
 import type { CloneStats } from './plan.js';
@@ -23,39 +27,51 @@ export declare function formatBytes(bytes: number): string;
 export declare function formatStats(stats: CloneStats): string;
 /** Supported command forms. */
 export declare const USAGE: string;
+/** Every fact a clone result reports, in the order it is printed. */
+export interface CloneReport {
+    /** Target session identity. */
+    readonly targetId: string;
+    /** Source session identity this cut was taken from. */
+    readonly sourceId: string;
+    /** Workspace that owns the target, or would own it. */
+    readonly workspaceTitle: string;
+    /** Working directory the target continues in, when its header carries one. */
+    readonly cwd?: string;
+    /** Durable title on the target, when one exists. */
+    readonly title?: string;
+    /** Plan statistics. */
+    readonly stats: CloneStats;
+}
 /**
- * Preview text for an unwritten plan.
- * @param targetId - deterministic target identity.
- * @param title - title the new clone would receive, when known.
- * @param stats - plan statistics.
+ * Text for an unwritten plan.
+ *
+ * The plan already carries every check the write repeats, so the only thing a
+ * preview cannot know is whether a concurrent writer wins the race.
+ * @param report - reported facts.
+ * @param reuse - whether the target already exists for this cut.
  * @returns a command result body.
  */
-export declare function previewText(targetId: string, title: string | undefined, stats: CloneStats): string;
+export declare function previewText(report: CloneReport, reuse: boolean): string;
 /**
  * Success text for a newly written clone.
- * @param id - stored target id.
- * @param workspaceTitle - owning workspace title.
- * @param title - durable clone title, when one was written.
- * @param stats - plan statistics.
+ * @param report - reported facts.
  * @returns a command result body.
  */
-export declare function createdText(id: string, workspaceTitle: string, title: string | undefined, stats: CloneStats): string;
+export declare function createdText(report: CloneReport): string;
 /**
  * Success text for a reused clone.
- * @param id - stored target id.
- * @param workspaceTitle - owning workspace title.
- * @param title - stored clone title, when known.
- * @param stats - plan statistics.
+ * @param report - reported facts.
  * @returns a command result body.
  */
-export declare function reusedText(id: string, workspaceTitle: string, title: string | undefined, stats: CloneStats): string;
+export declare function reusedText(report: CloneReport): string;
 /**
  * Success text for an attachment-only retry.
  * @param id - attached target id.
  * @param workspaceTitle - owning workspace title.
+ * @param cwd - working directory the stored session carries, when known.
  * @returns a command result body.
  */
-export declare function attachedText(id: string, workspaceTitle: string): string;
+export declare function attachedText(id: string, workspaceTitle: string, cwd?: string): string;
 /**
  * Recover an unrecognized slash line as an ordinary user message.
  *

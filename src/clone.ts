@@ -110,11 +110,37 @@ export interface CloneResult {
   readonly reused: boolean
 }
 
+/** What applying one cut would do, proved without writing anything. */
+export interface ClonePreviewResult {
+  /** Target session identity. */
+  readonly id: SessionId
+  /** Header the target already has, or would receive. */
+  readonly header: SessionHeader
+  /** Workspace the target belongs to, or would belong to. */
+  readonly workspace: Workspace
+  /** Durable title on the target, when one exists or is planned. */
+  readonly title?: string
+  /** Plan statistics. */
+  readonly stats: CloneStats
+  /** Whether the target is already stored for this cut. */
+  readonly reused: boolean
+}
+
 /** One stored target read back from persistence. */
 interface StoredClone {
   readonly header: SessionHeader
   readonly inheritedEventCount: number
   readonly events: readonly SessionEvent[]
+}
+
+/** One planned target and the workspace it belongs to. */
+interface PreparedClone {
+  /** Planned candidate. */
+  readonly plan: ClonePlan
+  /** Workspace that owns the source, which the target joins. */
+  readonly workspace: Workspace
+  /** Already-stored target, when this cut was written before. */
+  readonly stored?: StoredClone
 }
 
 /**
@@ -224,16 +250,25 @@ async function attachTarget(
   }
 }
 
-/** Reuse one already-stored target after proving its prefix is this exact clone. */
-async function reuseStoredClone(
+/**
+ * Read one already-stored target and prove it is this exact clone.
+ *
+ * Reuse verifies the surface-bearing prefix, not the optional trailing title
+ * event: a racing creator may have stored the same clone without a title, and a
+ * successful retry must not conflict over a log-only suffix.
+ * @param dependencies - host services.
+ * @param plan - planned candidate.
+ * @param signal - optional cancellation.
+ * @returns the stored target.
+ */
+async function readVerifiedClone(
   dependencies: CloneDependencies,
   plan: ClonePlan,
-  request: CloneRequest,
-  workspace: Workspace,
-): Promise<CloneResult> {
+  signal: AbortSignal | undefined,
+): Promise<StoredClone> {
   let stored: StoredClone
   try {
-    stored = await readStoredClone(dependencies.persistence, plan.header.id, request.signal)
+    stored = await readStoredClone(dependencies.persistence, plan.header.id, signal)
   } catch (error) {
     throw new SurfaceCloneError(
       'TARGET_UNREADABLE',
@@ -241,9 +276,6 @@ async function reuseStoredClone(
       { cause: error },
     )
   }
-  // Reuse verifies the surface-bearing prefix, not the optional trailing title
-  // event: a racing creator may have stored the same clone without a title, and
-  // a successful retry must not conflict over a log-only suffix.
   const baseEvents = plan.title === undefined ? plan.events : plan.events.slice(0, -1)
   const basePlan: ClonePlan = {
     ...plan,
@@ -251,32 +283,25 @@ async function reuseStoredClone(
     title: undefined,
   }
   verifyStoredClone(basePlan, stored.header, stored.events, stored.inheritedEventCount)
-  await attachTarget(dependencies, stored, workspace)
-  const title = sourceTitleOf(stored.events)
-  return {
-    id: plan.header.id,
-    header: stored.header,
-    workspace,
-    ...(title === undefined ? {} : { title }),
-    stats: plan.stats,
-    reused: true,
-  }
+  return stored
 }
 
 /**
- * Create (or reuse) the deterministic clone of one source cut.
+ * Plan one clone and prove every precondition a write would need.
  *
- * Reuse is keyed by the source identity and exact cut, so a retry after a lost
- * command result cannot create a second session. A stored target is accepted
- * only when its event prefix is byte-identical to the plan.
+ * Preview and creation share this path, so a successful preview is exactly the
+ * set of guarantees the write repeats: the source surface folds to the
+ * candidate, both host validators accept it, attachment references resolve, a
+ * workspace owns the cut, and a target already stored for this cut still
+ * matches the plan event for event.
  * @param dependencies - host services.
  * @param request - exact source cut.
- * @returns the stored target and its workspace.
+ * @returns the planned target, its workspace, and any stored target.
  */
-export async function createSurfaceClone(
+async function prepareClone(
   dependencies: CloneDependencies,
   request: CloneRequest,
-): Promise<CloneResult> {
+): Promise<PreparedClone> {
   request.signal?.throwIfAborted()
   const targetId = cloneTargetId(request.sourceId, request.sourceEvents)
   // Times are derived from the source cut, not the wall clock: the same cut
@@ -326,9 +351,70 @@ export async function createSurfaceClone(
   request.signal?.throwIfAborted()
 
   const workspace = await findWorkspace(dependencies, request.sourceId, plan.header.cwd as string)
-  if (existing !== undefined) {
-    return reuseStoredClone(dependencies, plan, request, workspace)
+  if (existing === undefined) return { plan, workspace }
+  return { plan, workspace, stored: await readVerifiedClone(dependencies, plan, request.signal) }
+}
+
+/**
+ * Report what applying one source cut would do, without writing anything.
+ *
+ * This runs the same planning, preflight, attachment, workspace, and
+ * prefix-match work as a write, so a preview fails exactly where an apply would
+ * and names the same target, workspace, working directory, and title.
+ * @param dependencies - host services.
+ * @param request - exact source cut.
+ * @returns the target that would be created or reused.
+ */
+export async function previewSurfaceClone(
+  dependencies: CloneDependencies,
+  request: CloneRequest,
+): Promise<ClonePreviewResult> {
+  const { plan, workspace, stored } = await prepareClone(dependencies, request)
+  const title = stored === undefined ? plan.title : sourceTitleOf(stored.events)
+  return {
+    id: plan.header.id,
+    header: stored?.header ?? plan.header,
+    workspace,
+    ...(title === undefined ? {} : { title }),
+    stats: plan.stats,
+    reused: stored !== undefined,
   }
+}
+
+/**
+ * Create (or reuse) the deterministic clone of one source cut.
+ *
+ * Reuse is keyed by the source identity and exact cut, so a retry after a lost
+ * command result cannot create a second session. A stored target is accepted
+ * only when its event prefix is byte-identical to the plan. Planning and every
+ * precondition are shared with {@link previewSurfaceClone}; this function adds
+ * only the write, the cold read-back, and the workspace attachment.
+ * @param dependencies - host services.
+ * @param request - exact source cut.
+ * @returns the stored target and its workspace.
+ */
+export async function createSurfaceClone(
+  dependencies: CloneDependencies,
+  request: CloneRequest,
+): Promise<CloneResult> {
+  const prepared = await prepareClone(dependencies, request)
+  const { plan, workspace } = prepared
+  const targetId = plan.header.id
+
+  /** Attach a target that is already durable and finish the reuse result. */
+  const finishReuse = async (stored: StoredClone): Promise<CloneResult> => {
+    await attachTarget(dependencies, stored, workspace)
+    const title = sourceTitleOf(stored.events)
+    return {
+      id: targetId,
+      header: stored.header,
+      workspace,
+      ...(title === undefined ? {} : { title }),
+      stats: plan.stats,
+      reused: true,
+    }
+  }
+  if (prepared.stored !== undefined) return finishReuse(prepared.stored)
 
   let handle
   try {
@@ -340,7 +426,9 @@ export async function createSurfaceClone(
     // A concurrent attempt may have won the create race. Reuse it rather than
     // reporting a failure the user would retry into a duplicate.
     const raced = await dependencies.persistence.stat(targetId).catch(() => undefined)
-    if (raced !== undefined) return reuseStoredClone(dependencies, plan, request, workspace)
+    if (raced !== undefined) {
+      return finishReuse(await readVerifiedClone(dependencies, plan, request.signal))
+    }
     throw new SurfaceCloneError(
       'PERSIST_FAILED',
       `Could not create the target session: ${errorText(error)}`,

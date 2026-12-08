@@ -50,6 +50,10 @@ export interface CloneStats {
   readonly sourceDroppedEventCount: number
   /** Events written to the clone. */
   readonly outputEventCount: number
+  /** Turns written to the clone. */
+  readonly turnCount: number
+  /** Steps written across all turns of the clone. */
+  readonly stepCount: number
   /** Clone events with no source counterpart (turn/step skeleton, optional empty system head, title). */
   readonly synthesizedEventCount: number
   /** Native tool calls re-emitted. */
@@ -456,6 +460,8 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   let step = 0
   let turnOpen = false
   let stepOpen = false
+  let turnsWritten = 0
+  let stepsWritten = 0
   let sourceTurn: number | undefined
   let sourceStep: number | undefined
   let synthesized = 0
@@ -469,6 +475,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     sourceStep = undefined
     push('turn/start', { turn }, undefined, at)
     turnOpen = true
+    turnsWritten += 1
     synthesized += 1
   }
   const openStep = (atSourceStep: number, at: number): void => {
@@ -478,6 +485,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     sourceStep = atSourceStep
     push('step/start', { turn, step }, undefined, at)
     stepOpen = true
+    stepsWritten += 1
     synthesized += 1
   }
   const closeStep = (): void => {
@@ -950,6 +958,8 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     sourceCopiedEventCount: copied.size,
     sourceDroppedEventCount: input.sourceEvents.length - copied.size,
     outputEventCount: events.length,
+    turnCount: turnsWritten,
+    stepCount: stepsWritten,
     synthesizedEventCount: synthesized,
     toolCallCount,
     toolResultCount,

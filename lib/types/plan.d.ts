@@ -20,6 +20,10 @@ export interface CloneStats {
     readonly sourceDroppedEventCount: number;
     /** Events written to the clone. */
     readonly outputEventCount: number;
+    /** Turns written to the clone. */
+    readonly turnCount: number;
+    /** Steps written across all turns of the clone. */
+    readonly stepCount: number;
     /** Clone events with no source counterpart (turn/step skeleton, optional empty system head, title). */
     readonly synthesizedEventCount: number;
     /** Native tool calls re-emitted. */

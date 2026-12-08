@@ -1479,28 +1479,48 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
       signal,
     })
 
+    // Everything after the outcome line: preview and apply must report the same
+    // fields in the same order, so a preview is the write's report minus the write.
+    const body = (text) => text.split('\n').slice(1).join('\n')
     const before = (await persistence.list()).length
     const preview = await registered[0].handler(invocation('preview'))
     assert.equal(preview.kind, 'success')
-    assert.match(preview.text, /Preview only/)
+    assert.match(preview.text, /^Preview only; nothing was written\. Applying this would create the session below\./)
+    assert.match(preview.text, /^Target: session-[0-9a-f]{8}-/m)
+    assert.match(preview.text, /^Source: session-command$/m)
+    assert.match(preview.text, /^Workspace: /m)
+    assert.match(preview.text, /^Working directory: /m)
+    assert.match(preview.text, /^Turns: \d+$/m)
+    assert.match(preview.text, /^Steps: \d+$/m)
     assert.equal((await persistence.list()).length, before)
     assert.equal(published.length, 0)
 
     const start = Date.now()
     const created = await registered[0].handler(invocation(''))
     assert.equal(created.kind, 'success')
-    assert.match(created.text, /^Created session-[0-9a-f]{8}-/)
+    assert.match(created.text, /^Created and attached the session below\./)
+    assert.equal(body(preview.text), body(created.text))
+    assert.equal((await persistence.list()).length, before + 1)
+
+    // The same cut is now stored, so the preview must say so before anything is
+    // written, with the same body the write will report.
+    const previewAgain = await registered[0].handler(invocation('preview'))
+    assert.equal(previewAgain.kind, 'success')
+    assert.match(previewAgain.text, /^Preview only; nothing was written\. Applying this would reuse the session below\./)
+    assert.equal(body(previewAgain.text), body(created.text))
     assert.equal((await persistence.list()).length, before + 1)
 
     const reused = await registered[0].handler(invocation('apply'))
     assert.equal(reused.kind, 'success')
-    assert.match(reused.text, /already existed/)
+    assert.match(reused.text, /^Reused the session below; it already existed for this source cut\./)
+    assert.equal(body(reused.text), body(created.text))
     assert.equal((await persistence.list()).length, before + 1)
 
     const targetId = (await import('../lib/index.js')).cloneTargetId(source.id, source.events)
     const attach = await registered[0].handler(invocation(`attach ${String(targetId)}`))
     assert.equal(attach.kind, 'success')
-    assert.match(attach.text, /^Attached session-[0-9a-f]{8}-/)
+    assert.match(attach.text, /^Attached the stored session below to its workspace\./)
+    assert.match(attach.text, new RegExp(`^Target: ${String(targetId)}$`, 'm'))
     assert.ok(attached.includes(targetId))
     assert.equal(published.length, 3)
     const stored = await readBack(persistence, targetId)
