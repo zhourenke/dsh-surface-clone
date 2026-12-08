@@ -20,6 +20,7 @@ import { planSurfaceClone } from './plan.js'
 import type { ClonePlan, CloneStats } from './plan.js'
 import { preflightPlan, verifyStoredClone } from './preflight.js'
 import { cloneTargetId } from './source.js'
+import { chooseCloneTitle, sourceTitleOf } from './title.js'
 
 /** The narrow projection-cache face used after a successful write. */
 export interface ProjectionCacheLike {
@@ -30,6 +31,12 @@ export interface ProjectionCacheLike {
 export interface WorkspaceRegistryLike {
   list(): readonly Workspace[]
   resolveByPath(path: string): Promise<Workspace | undefined>
+}
+
+/** The narrow durable-title face used to avoid reusing a fork sequence. */
+export interface TitleReaderLike {
+  /** Durable titles already used by listed sessions. */
+  list(signal?: AbortSignal): Promise<readonly string[]>
 }
 
 /** Host services the operation needs. */
@@ -44,6 +51,8 @@ export interface CloneDependencies {
   readonly projectionCache?: ProjectionCacheLike
   /** Optional attachment store used to verify visible attachment references. */
   readonly attachments?: AttachmentCheckerLike
+  /** Optional durable-title reader used to choose the next fork sequence. */
+  readonly titleReader?: TitleReaderLike
   /** Optional diagnostic sink. */
   readonly logger?: { warn(message: string): void }
 }
@@ -72,6 +81,8 @@ export interface CloneResult {
   readonly header: SessionHeader
   /** Workspace the target was attached to. */
   readonly workspace: Workspace
+  /** Durable title on the target, when one exists. */
+  readonly title?: string
   /** Plan statistics. */
   readonly stats: CloneStats
   /** Whether an earlier attempt already stored the target. */
@@ -167,12 +178,23 @@ async function reuseStoredClone(
       { cause: error },
     )
   }
-  verifyStoredClone(plan, stored.header, stored.events, stored.inheritedEventCount)
+  // Reuse verifies the surface-bearing prefix, not the optional trailing title
+  // event: a racing creator may have stored the same clone without a title, and
+  // a successful retry must not conflict over a log-only suffix.
+  const baseEvents = plan.title === undefined ? plan.events : plan.events.slice(0, -1)
+  const basePlan: ClonePlan = {
+    ...plan,
+    events: baseEvents,
+    title: undefined,
+  }
+  verifyStoredClone(basePlan, stored.header, stored.events, stored.inheritedEventCount)
   await attachTarget(plan.header.id, workspace)
+  const title = sourceTitleOf(stored.events)
   return {
     id: plan.header.id,
     header: stored.header,
     workspace,
+    ...(title === undefined ? {} : { title }),
     stats: plan.stats,
     reused: true,
   }
@@ -199,6 +221,24 @@ export async function createSurfaceClone(
   // the same clone instead of conflicting with it.
   const cutTime = request.sourceEvents[request.sourceEvents.length - 1]?.time ?? request.now ?? Date.now()
   const createdAt = request.now ?? cutTime
+  const existing = await dependencies.persistence.stat(
+    targetId,
+    request.signal === undefined ? undefined : { signal: request.signal },
+  )
+  // A title is only chosen for a new target. Reuse must not recompute it from
+  // the now-larger title set, or a retry would plan a different title event
+  // than the stored target and fail its prefix check.
+  let title: string | undefined
+  const sourceTitle = sourceTitleOf(request.sourceEvents)
+  if (existing === undefined && sourceTitle !== undefined) {
+    let taken: readonly string[] = []
+    try {
+      taken = (await dependencies.titleReader?.list(request.signal)) ?? []
+    } catch (error) {
+      dependencies.logger?.warn(`surface-clone: could not read existing titles: ${errorText(error)}`)
+    }
+    title = chooseCloneTitle(sourceTitle, taken)
+  }
   const plan = planSurfaceClone({
     sourceId: request.sourceId,
     sourceHeader: request.sourceHeader,
@@ -209,6 +249,7 @@ export async function createSurfaceClone(
     // Event times are always the cut time, never the wall clock and never a
     // caller override: identical cuts must produce identical events.
     now: cutTime,
+    ...(title === undefined ? {} : { title }),
   })
   if (!isDeepStrictEqual(plan.sourceMessages, request.sourceMessages)) {
     throw new SurfaceCloneError(
@@ -221,7 +262,6 @@ export async function createSurfaceClone(
   request.signal?.throwIfAborted()
 
   const workspace = await findWorkspace(dependencies, request.sourceId, plan.header.cwd as string)
-  const existing = await dependencies.persistence.stat(targetId, request.signal === undefined ? undefined : { signal: request.signal })
   if (existing !== undefined) {
     return reuseStoredClone(dependencies, plan, request, workspace)
   }
@@ -283,6 +323,7 @@ export async function createSurfaceClone(
     id: targetId,
     header: stored.header,
     workspace,
+    ...(plan.title === undefined ? {} : { title: plan.title }),
     stats: plan.stats,
     reused: false,
   }

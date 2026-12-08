@@ -18,8 +18,9 @@
 | `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息与工具配对 |
 | `src/preflight.ts` | 写盘前双重宿主校验 + 写后冷读复验 |
 | `src/clone.ts` | 持久化编排、幂等复用、工作区挂接、挂接失败重试 |
+| `src/title.ts` | 源 durable 标题读取、fork 序号递增、避开已占用标题 |
 | `src/attachments.ts` | 可见附件在宿主机文件上的可达性检查 |
-| `src/format.ts` | 命令结果文案 |
+| `src/format.ts` | 命令结果文案（全部多行，供可展开命令卡片使用） |
 | `src/errors.ts` | 稳定错误码与 `SurfaceCloneError` |
 
 ## 3. 事件重建形状
@@ -40,6 +41,7 @@ turn/start {turn:1}
     tool/result      append, 当前可见结果（含 error/meta）
   step/end
 turn/end {kind:'completed'}
+[session/title]           log-only, 源标题 + fork 序号，source: user
 ```
 
 规划器按 surface 节点顺序遍历，规则：
@@ -52,6 +54,7 @@ turn/end {kind:'completed'}
 - step 关闭前所有 call 必须已经 resolve；否则 `TOOL_CALL_UNRESOLVED`。
 - compaction 检查点就是当前 surface 上的 `user/message`，按普通 append 放回实际位置，`source`（含 `compact-checkpoint` 标记）原样保留；`sourceEventSeqs` 丢弃（旧 seq 不再合法）。
 - 所有 `seq` 从 0 连续，`turn`/`step` 从 1 连续；只重映射明确支持的事件，不递归改写看似 ID/seq 的字段。
+- 标题事件放在最后：它是 log-only，不进入 surface；`messageSeqs: []` 与 `source.kind: 'user'` 是 V4 对显式用户标题的硬性配对。
 
 ## 4. 工具保真
 
@@ -80,7 +83,7 @@ sha256("dsh-surface-clone:v1:<sourceId>:<eventCount>:<lastEventTime>")[0..16]
 
 - 目标 id 采用原生 `session-<uuid>` 形状；字节来自 cut 指纹而不是随机源，因此仍是确定性的，同一 cut 会复用同一目标。
 - 事件时间固定取源 cut 的最后一个事件时间，不取墙钟；因此同一 cut 重复规划得到完全相同的事件前缀。
-- 已存在目标时，按前缀逐事件 `isDeepStrictEqual` 复验；通过则复用并确保挂接，不写第二份会话。
+- 已存在目标时，按**不含标题事件**的 surface 前缀逐事件 `isDeepStrictEqual` 复验；通过则复用并确保挂接，不写第二份会话。标题只在新建目标时选择，避免重试时因标题集合变化而把同一目标判成冲突。
 - 目标已被继续对话时，前缀仍然相等；复验通过，后续事件保留。
 - 挂接失败不会回滚已落盘目标；错误信息带目标 id，`/surface-clone attach <id>` 只重试挂接。
 - 只有前缀不一致才报 `TARGET_CONFLICT`，绝不覆盖。
@@ -122,7 +125,8 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - tool-result replacement：当前可见内容而非旧版本
 - 危险边界：开放 step、开放 turn、开放 compaction、缺 call、缺 result、call 参数不匹配、子代理、developer message、image offload、历史工具定义缺失、附件缺失、busy/inbox 非空
 - 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突
-- 命令路径：preview 不写盘、apply 创建、apply 复用、attach、busy/inbox/未知参数错误
+- 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
+- 命令路径：preview 不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
 
 尚未自动化的验收（需要真实 Web 宿主）：
 
@@ -137,6 +141,7 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 | 日志 | 源事件 | surface 节点 | 工具调用/结果 | 结果 |
 |---|---:|---:|---:|---|
 | 普通多轮（无 compaction） | 286 | 103 | 56 / 56（584,021 字节） | `plan` 消息深等、V4 preflight 通过、真实 JSONL 写盘 + 冷读消息深等 |
+| 普通多轮（当前增长到 499 事件） | 499 | 147 | 75 / 75（649,208 字节） | 标题事件加入后 V4 preflight 通过、消息深等、目标 305 事件 / 4 turns / 36 steps |
 | 含标准 compaction | 534 | 78 | 36 / 36（37,724 字节） | 1 个 checkpoint 保留、消息深等、V4 preflight 通过、真实 JSONL 写盘 + 冷读消息深等 |
 | 含动态工具增删的长会话 | 6,054 | 340 | — | 按设计拒绝：`UNSUPPORTED_DEVELOPER_MESSAGE` |
 
@@ -168,6 +173,6 @@ node -e "…evaluatePluginCompatibility…"
 ## 12. 后续扩展
 
 - **Web 操作入口**：把 `createSurfaceClone` / `attachExistingClone` 包进有会话访问校验的 Host 操作，前端只提交源 id、预览时的会话游标与操作 id；操作 id 可按源 cut 去重（当前目标 id 已按 cut 确定性生成）。
-- **更多 log-only 状态**：todo、goal、plan、子代理目录、标题。复制前要逐个确认其事件不引用旧 seq，且目标投影不会因此矛盾。
+- **更多 log-only 状态**：todo、goal、plan、子代理目录。复制前要逐个确认其事件不引用旧 seq，且目标投影不会因此矛盾。
 - **动态工具增删**：需要把历史 `request/header` 与 `developer/message` 按新 seq 重映射，并证明目标 `toolHistory()` 与源一致。
 - **image/offload**：需要把当前投影后的 `offloaded: true` 块物化进目标消息，或重新放回 offload 决策并重映射 `targets[].seq`；两条路都要额外验收。

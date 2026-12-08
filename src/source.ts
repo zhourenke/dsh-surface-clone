@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { Message } from '@deepseek-ai/dsh-llm'
+import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import { SurfaceCloneError } from './errors.js'
 
@@ -34,6 +34,8 @@ export interface LiveAgent {
   }
   /** The session this agent drives. */
   readonly session: LiveSession
+  /** Queue an ordinary follow-up turn; used to recover a rejected command line. */
+  readonly followup?: (message: UserMessage) => void
 }
 
 /** One exact source cut: header, raw log, and its derived messages. */

@@ -19,7 +19,7 @@ export interface CloneStats {
     readonly sourceDroppedEventCount: number;
     /** Events written to the clone. */
     readonly outputEventCount: number;
-    /** Clone events with no source counterpart (turn/step skeleton, optional empty system head). */
+    /** Clone events with no source counterpart (turn/step skeleton, optional empty system head, title). */
     readonly synthesizedEventCount: number;
     /** Native tool calls re-emitted. */
     readonly toolCallCount: number;
@@ -40,6 +40,8 @@ export interface ClonePlan {
     readonly sourceMessages: readonly Message[];
     /** Source surface fold used to build the candidate. */
     readonly sourceSurface: SurfaceFoldResult;
+    /** Durable title appended to the target, when one is planned. */
+    readonly title?: string;
     /** Plan statistics. */
     readonly stats: CloneStats;
 }
@@ -59,6 +61,8 @@ export interface PlanInput {
     readonly createdAt: number;
     /** Timestamp basis for synthesized events; defaults to `createdAt`. */
     readonly now?: number;
+    /** Durable title to append, usually the source title plus a fork sequence. */
+    readonly title?: string;
 }
 /**
  * Build one candidate log from the current source surface.

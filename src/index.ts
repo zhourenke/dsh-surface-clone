@@ -14,7 +14,9 @@
 import { isDeepStrictEqual } from 'node:util'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -23,7 +25,15 @@ import type { AttachmentCheckerLike } from './attachments.js'
 import { attachExistingClone, createSurfaceClone } from './clone.js'
 import type { CloneDependencies, ProjectionCacheLike } from './clone.js'
 import { SurfaceCloneError, errorText } from './errors.js'
-import { USAGE, attachedText, createdText, previewText, reusedText } from './format.js'
+import {
+  USAGE,
+  attachedText,
+  createdText,
+  failedText,
+  previewText,
+  recoveredText,
+  reusedText,
+} from './format.js'
 import { planSurfaceClone } from './plan.js'
 import type { ClonePlan } from './plan.js'
 import { preflightPlan } from './preflight.js'
@@ -50,6 +60,44 @@ export const inject = ['commands', 'sessions', 'sessionPersistence', 'workspaceR
 /** Command name without the leading slash. */
 const COMMAND_NAME = 'surface-clone'
 
+/** Narrow durable-title lookup faces; both services are optional on a profile. */
+interface SessionQueryTitleFace {
+  listSessions(signal?: AbortSignal): Promise<readonly { header: SessionHeader }[]>
+}
+interface ProjectionCacheTitleFace {
+  cachedSnapshot(
+    meta: SessionHeader,
+    keys?: readonly string[],
+  ): { values: { title?: unknown } } | undefined
+}
+
+/**
+ * Collect durable titles already used by listed sessions.
+ *
+ * The projection cache is the cheap title read; a missing cache or a failed
+ * scan degrades to "no taken titles", which only affects the fork sequence and
+ * never the clone itself.
+ * @param ctx - host context.
+ * @returns known durable titles.
+ */
+async function collectTakenTitles(ctx: Context, signal?: AbortSignal): Promise<readonly string[]> {
+  const query = ctx.get('sessionQuery') as SessionQueryTitleFace | undefined
+  const cache = ctx.get('sessionProjectionCache') as ProjectionCacheTitleFace | undefined
+  if (query?.listSessions === undefined || cache?.cachedSnapshot === undefined) return []
+  try {
+    const records = await query.listSessions(signal)
+    const titles: string[] = []
+    for (const record of records) {
+      const title = cache.cachedSnapshot(record.header, ['title'])?.values.title
+      if (typeof title === 'string' && title.trim().length > 0) titles.push(title)
+    }
+    return titles
+  } catch (error) {
+    ctx.logger.warn(`surface-clone: could not read existing titles: ${errorText(error)}`)
+    return []
+  }
+}
+
 /** Collect the host services used by one command invocation. */
 function dependenciesOf(ctx: Context): CloneDependencies {
   return {
@@ -58,6 +106,7 @@ function dependenciesOf(ctx: Context): CloneDependencies {
     projections: ctx.sessions.messageProjections,
     projectionCache: ctx.get('sessionProjectionCache') as ProjectionCacheLike | undefined,
     attachments: ctx.get('attachments') as AttachmentCheckerLike | undefined,
+    titleReader: { list: (signal) => collectTakenTitles(ctx, signal) },
     logger: ctx.logger,
   }
 }
@@ -108,11 +157,33 @@ async function execute(ctx: Context, invocation: CommandInvocation): Promise<Com
       return { kind: 'success', text: USAGE }
     }
     if (raw !== '' && raw !== 'apply' && raw !== 'preview') {
-      return { kind: 'error', text: `${USAGE} (unknown argument ${JSON.stringify(raw)})` }
+      // A line that starts with `/surface-clone` but is not one of the known
+      // forms is almost always a normal message the composer claimed. Sending
+      // it as an ordinary follow-up preserves the user's text instead of
+      // leaving only a truncated error card.
+      // `rawInput` normally includes the separator whitespace. Tests and
+      // programmatic callers may omit it, so restore one only when absent.
+      const line = `/${COMMAND_NAME}${/^\s/u.test(invocation.rawInput) ? '' : ' '}${invocation.rawInput}`
+      const followup = agent.followup
+      if (followup === undefined) {
+        return { kind: 'error', text: recoveredText(line, false) }
+      }
+      const message = createUserMessage({
+        content: [{ type: 'text', text: line }],
+        source: { kind: 'user' },
+      })
+      setImmediate(() => {
+        try {
+          followup(message)
+        } catch (error) {
+          ctx.logger.warn(`surface-clone: could not forward the rejected line: ${errorText(error)}`)
+        }
+      })
+      return { kind: 'success', text: recoveredText(line) }
     }
     if (raw === 'preview') {
       const plan = planLiveCut(ctx, agent)
-      return { kind: 'success', text: previewText(String(plan.header.id), plan.stats) }
+      return { kind: 'success', text: previewText(String(plan.header.id), plan.title, plan.stats) }
     }
 
     const source = snapshotLiveSource(agent)
@@ -124,14 +195,14 @@ async function execute(ctx: Context, invocation: CommandInvocation): Promise<Com
       signal: invocation.signal,
     })
     const text = result.reused
-      ? reusedText(String(result.id), result.workspace.title, result.stats)
-      : createdText(String(result.id), result.workspace.title, result.stats)
+      ? reusedText(String(result.id), result.workspace.title, result.title, result.stats)
+      : createdText(String(result.id), result.workspace.title, result.title, result.stats)
     return { kind: 'success', text }
   } catch (error) {
-    if (invocation.signal.aborted) return { kind: 'error', text: 'Surface clone cancelled.' }
-    if (error instanceof SurfaceCloneError) return { kind: 'error', text: error.message }
+    if (invocation.signal.aborted) return { kind: 'error', text: failedText('Surface clone cancelled.') }
+    if (error instanceof SurfaceCloneError) return { kind: 'error', text: failedText(error.message) }
     ctx.logger.error?.(error)
-    return { kind: 'error', text: `Surface clone failed: ${errorText(error)}` }
+    return { kind: 'error', text: failedText(`Unexpected failure: ${errorText(error)}`) }
   }
 }
 

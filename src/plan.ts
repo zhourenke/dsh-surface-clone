@@ -49,7 +49,7 @@ export interface CloneStats {
   readonly sourceDroppedEventCount: number
   /** Events written to the clone. */
   readonly outputEventCount: number
-  /** Clone events with no source counterpart (turn/step skeleton, optional empty system head). */
+  /** Clone events with no source counterpart (turn/step skeleton, optional empty system head, title). */
   readonly synthesizedEventCount: number
   /** Native tool calls re-emitted. */
   readonly toolCallCount: number
@@ -71,6 +71,8 @@ export interface ClonePlan {
   readonly sourceMessages: readonly Message[]
   /** Source surface fold used to build the candidate. */
   readonly sourceSurface: SurfaceFoldResult
+  /** Durable title appended to the target, when one is planned. */
+  readonly title?: string
   /** Plan statistics. */
   readonly stats: CloneStats
 }
@@ -91,6 +93,8 @@ export interface PlanInput {
   readonly createdAt: number
   /** Timestamp basis for synthesized events; defaults to `createdAt`. */
   readonly now?: number
+  /** Durable title to append, usually the source title plus a fork sequence. */
+  readonly title?: string
 }
 
 /**
@@ -460,6 +464,18 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   }
   closeTurn()
 
+  if (input.title !== undefined && input.title.trim().length > 0) {
+    // The title is log-only and comes last, so it never changes the surface or
+    // the turn skeleton. It is a user title (empty messageSeqs), which V4
+    // requires exactly for `source.kind: 'user'`.
+    pushLogOnly('session/title', {
+      title: input.title,
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    synthesized += 1
+  }
+
   if (usedToolNames.size > 0 && state.requestHeader !== undefined) {
     const headerData = state.requestHeader.data as { header?: { tools?: unknown } }
     const tools = headerData.header?.tools
@@ -492,5 +508,16 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     toolResultBytes,
     checkpointCount,
   }
-  return { header, events, sourceMessages, sourceSurface, stats }
+  return {
+    header,
+    events,
+    sourceMessages,
+    sourceSurface,
+    ...(input.title === undefined ? {} : { title: input.title }),
+    stats: {
+      ...stats,
+      outputEventCount: events.length,
+      synthesizedEventCount: synthesized,
+    },
+  }
 }

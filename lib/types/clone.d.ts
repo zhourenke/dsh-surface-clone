@@ -22,6 +22,11 @@ export interface WorkspaceRegistryLike {
     list(): readonly Workspace[];
     resolveByPath(path: string): Promise<Workspace | undefined>;
 }
+/** The narrow durable-title face used to avoid reusing a fork sequence. */
+export interface TitleReaderLike {
+    /** Durable titles already used by listed sessions. */
+    list(signal?: AbortSignal): Promise<readonly string[]>;
+}
 /** Host services the operation needs. */
 export interface CloneDependencies {
     /** Durable session storage. */
@@ -34,6 +39,8 @@ export interface CloneDependencies {
     readonly projectionCache?: ProjectionCacheLike;
     /** Optional attachment store used to verify visible attachment references. */
     readonly attachments?: AttachmentCheckerLike;
+    /** Optional durable-title reader used to choose the next fork sequence. */
+    readonly titleReader?: TitleReaderLike;
     /** Optional diagnostic sink. */
     readonly logger?: {
         warn(message: string): void;
@@ -62,6 +69,8 @@ export interface CloneResult {
     readonly header: SessionHeader;
     /** Workspace the target was attached to. */
     readonly workspace: Workspace;
+    /** Durable title on the target, when one exists. */
+    readonly title?: string;
     /** Plan statistics. */
     readonly stats: CloneStats;
     /** Whether an earlier attempt already stored the target. */

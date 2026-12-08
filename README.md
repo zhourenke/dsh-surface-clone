@@ -58,13 +58,24 @@ dsh plugin --profile web remove @zhourenke/dsh-surface-clone
 
 命令注册时声明了自由输入提示，Web composer 会把它当作可带参数的 slash command；如果升级后仍把 `/surface-clone preview` 当普通消息发给模型，先确认宿主已重启并刷新页面。宿主侧解析器本身支持参数。
 
+如果一行以 `/surface-clone` 开头但不符合上述形式（例如 `/surface-clone preview 后面还有一段话`），插件不会只报一个截断错误：它会把**完整原始行**作为一条普通用户消息转发给源 Agent，并在命令卡片里重复整行。命令结果全部是多行文本，Web 命令卡片因此可以点开查看完整内容；单行结果只会显示省略号，这是卡片渲染的固定行为。
+
 成功时返回类似：
 
 ```text
-Created session-1f0a… in workspace "CreatePlugin": 12 visible node(s) -> 18 event(s); 3 tool call(s) / 3 result(s) (128.0 KiB); 47 source event(s) omitted.
+Created session-1f0a…
+Workspace: "CreatePlugin"
+Title: 原会话标题 (1)
+Visible surface nodes: 12
+Output events: 19
+Tool calls: 3
+Tool results: 3 (128.0 KiB)
+Source events omitted: 47
 ```
 
-目标是**源会话所在工作区**里的一个新会话，不是命令执行时界面当前选中的工作区。若在会话列表里找不到，先切换到源会话所属的工作区；目标的 `createdAt` 是源切点时间，列表可能按时间把它排在较早的位置。
+目标标题按原生 fork 的规则生成：读取源会话最新的 durable `session/title`，追加或递增末尾序号，并避开列表里已占用的标题。源会话没有 durable 标题时，目标也没有标题；目标仍可正常打开。
+
+目标是**源会话所在工作区**里的一个新会话，不是命令执行时界面当前选中的工作区。若在会话列表里找不到，先切换到源会话所属的工作区并展开该工作区分组；目标的 `createdAt` 是源切点时间，列表可能按时间把它排在较早的位置。宿主侧的会话列表是拉取式的，刚创建后如果分组仍是折叠状态或页面尚未重新连接，刷新一次页面再展开即可。
 
 同一源 cut 重复执行会复用同一个目标 id，不会产生第二份会话；源日志增长后 cut 变化，会自然得到新的目标 id。挂接失败时错误信息会带上已落盘的目标 id，用 `attach` 重试即可。
 
@@ -78,6 +89,7 @@ Created session-1f0a… in workspace "CreatePlugin": 12 visible node(s) -> 18 ev
 - `tool/result` 的当前可见内容（含大结果全文）、`error` 与 `meta`
 - 标准 compaction 检查点：作为普通 user 消息放回实际 surface 位置
 - 最新 `request/header`、`model/selection`、`agent-preset/selected`、`working-directory/change`
+- 源会话最新的 durable 标题，按原生 fork 规则追加序号
 
 拒绝（给出具体原因，不会静默摘要或截断）：
 
@@ -91,7 +103,7 @@ Created session-1f0a… in workspace "CreatePlugin": 12 visible node(s) -> 18 ev
 
 ## 已知限制
 
-- 目标不复制标题、todo、goal、plan、子代理目录、权限/审批/沙箱状态；这些是源会话的运行时状态，不是当前 surface。
+- 目标不复制 todo、goal、plan、子代理目录、权限/审批/沙箱状态；这些是源会话的运行时状态，不是当前 surface。标题只复制 durable `session/title`，不复制 UI 临时显示名。
 - 工具结果里的 spill locator 与附件引用按原样复制；只有底层 DSH home 中的对象仍然存在时才可读。
 - 目标恢复后的第一次请求会重新装配 system prompt 和工具表；动态上下文、时间、插件注入与源会话可能不同，因此不能保证首请求逐字节相同，也不能保证 provider 缓存命中。
 - 源会话使用的 provider/model 必须仍然可用；目标按源 header 记录的模型路由继续。
@@ -116,7 +128,7 @@ node -e "const fs=require('fs'),z=require('zlib'); const p=process.argv[1]; fs.w
 pnpm test
 ```
 
-测试会构建产物并运行全部用例，覆盖可见 surface 保真、原生工具配对与大结果字节比较、compaction 检查点、tool-result replacement、开放边界拒绝、真实 V4 校验、真实 JSONL 落盘与冷读、重试挂接和命令路径。
+测试会构建产物并运行全部用例，覆盖可见 surface 保真、原生工具配对与大结果字节比较、compaction 检查点、tool-result replacement、标题与序号、开放边界拒绝、真实 V4 校验、真实 JSONL 落盘与冷读、重试挂接、命令路径和拒绝行转发。
 
 ## 配置
 

@@ -4,7 +4,7 @@
  *
  * @module @zhourenke/dsh-surface-clone/source
  */
-import type { Message } from '@deepseek-ai/dsh-llm';
+import type { Message, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session';
 /** The narrow live-session face this plugin reads. */
 export interface LiveSession {
@@ -28,6 +28,8 @@ export interface LiveAgent {
     };
     /** The session this agent drives. */
     readonly session: LiveSession;
+    /** Queue an ordinary follow-up turn; used to recover a rejected command line. */
+    readonly followup?: (message: UserMessage) => void;
 }
 /** One exact source cut: header, raw log, and its derived messages. */
 export interface SourceSnapshot {

@@ -118,7 +118,7 @@ function basicSource(id = 'session-source') {
   return { id: header.id, header, events: f.events, messages: session.deriveMessages() }
 }
 
-function planOf(source, target = 'session-target') {
+function planOf(source, target = 'session-target', title = undefined) {
   return planSurfaceClone({
     sourceId: source.id,
     sourceHeader: source.header,
@@ -127,6 +127,7 @@ function planOf(source, target = 'session-target') {
     targetId: SessionId(target),
     createdAt: 1_700_000_100_000,
     now: 1_700_000_100_000,
+    ...(title === undefined ? {} : { title }),
   })
 }
 
@@ -724,11 +725,13 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     assert.match(registered[0].input.hint, /preview/)
 
     const signal = new AbortController().signal
+    const forwarded = []
     const invocation = (rawInput, status = 'idle', inbox = { nextTurn: [], nextStep: [] }) => ({
       commandId: 'command-1',
       agent: {
         status,
         inbox,
+        followup(message) { forwarded.push(message) },
         session: {
           id: source.id,
           header: source.header,
@@ -775,11 +778,59 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     assert.match(pending.text, /queued message/)
 
     const unknown = await registered[0].handler(invocation('nonsense'))
-    assert.equal(unknown.kind, 'error')
-    assert.match(unknown.text, /Usage:/)
+    assert.equal(unknown.kind, 'success')
+    assert.match(unknown.text, /not a recognized/)
+    assert.ok(unknown.text.includes('\n'))
+    assert.ok(unknown.text.includes('/surface-clone nonsense'))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(forwarded.length, 1)
+    assert.equal(forwarded[0].role, 'user')
+    assert.equal(forwarded[0].content[0].text, '/surface-clone nonsense')
+
+    const prose = await registered[0].handler(invocation('preview 确实可用的文字不能丢'))
+    assert.equal(prose.kind, 'success')
+    assert.ok(prose.text.includes('/surface-clone preview 确实可用的文字不能丢'))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(forwarded.length, 2)
+    assert.equal(forwarded[1].content[0].text, '/surface-clone preview 确实可用的文字不能丢')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('a planned title is a log-only trailing event and survives preflight', () => {
+  const source = basicSource('session-titled')
+  const title = '原始会话标题 (1)'
+  const plan = planOf(source, 'session-titled-clone', title)
+  preflightPlan(plan)
+
+  assert.equal(plan.title, title)
+  const event = plan.events.at(-1)
+  assert.equal(event.type, 'session/title')
+  assert.deepEqual(event.data, {
+    title,
+    messageSeqs: [],
+    source: { kind: 'user' },
+  })
+  assert.equal(plan.stats.outputEventCount, plan.events.length)
+  assert.equal(plan.stats.synthesizedEventCount, plan.events.filter((entry) =>
+    entry.type === 'turn/start' || entry.type === 'turn/end'
+    || entry.type === 'step/start' || entry.type === 'step/end'
+    || entry.type === 'session/title').length)
+  assert.deepEqual(
+    Session.create(plan.header.id, plan.events, plan.header).deriveMessages(),
+    source.messages,
+  )
+})
+
+test('fork titles increment while preserving parenthesis style', async () => {
+  const { chooseCloneTitle, incrementedTitle } = await import('../lib/title.js')
+  assert.equal(incrementedTitle('标题'), '标题 (1)')
+  assert.equal(incrementedTitle('标题 (1)'), '标题 (2)')
+  assert.equal(incrementedTitle('标题（2）'), '标题（3）')
+  assert.equal(chooseCloneTitle('标题', ['标题 (1)', '标题 (2)']), '标题 (3)')
+  assert.equal(chooseCloneTitle('标题 (1)', ['标题 (2)']), '标题 (3)')
+  assert.equal(chooseCloneTitle(undefined, []), undefined)
 })
 
 test('planning is deterministic for one cut and changes with the cut', () => {
