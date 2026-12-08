@@ -56,6 +56,8 @@ dsh plugin --profile web remove @zhourenke/dsh-surface-clone
 | `/surface-clone attach <session-id>` | 只重试挂接一个已经落盘的目标，不再创建 |
 | `/surface-clone help` | 打印用法 |
 
+命令注册时声明了自由输入提示，Web composer 会把它当作可带参数的 slash command；如果升级后仍把 `/surface-clone preview` 当普通消息发给模型，先确认宿主已重启并刷新页面。宿主侧解析器本身支持参数。
+
 成功时返回类似：
 
 ```text
