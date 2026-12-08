@@ -105,14 +105,17 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 → handle.close()
 → open(id, 'read') + read(0)
 → restoreReleasedV4Artifact + Session.create + message deep-equal
-→ optional projectionCache.coldSnapshot(header, 0, events)
 → workspace.attachSession(id)
-→ api-session/added（已落盘的冷会话摘要）
+→ optional projectionCache.coldSnapshot(header, inheritedCut, events)
+→ api-session/added（已落盘的冷会话摘要，携带同一份冷投影块）
 ```
 
 - `Session.create` 校验消息形状与 surface 折叠；`restoreReleasedV4Artifact` 校验 V4 header、词汇表、生命周期、工具配对与所有权。
 - JSONL 冷读在 `finish()` 里再次跑 `assertReleasedV4Relationships`，所以写后回读是真正的冷读门槛。
-- `projectionCache` 是可选服务，写回失败仅记录日志。创建、复用和 `attach` 都在工作区写入完成后发布冷会话摘要。Web 使用同一个 `api-session/added` 事件接收原生会话，按会话权限转发，客户端按 ID 合并。不为发布摘要激活 Agent。
+- 冷投影块在挂接之后读一次：既写回持久缓存行，也作为 `api-session/added` 的 `values`/`asOfSeq`，按 `summaryKeys()` 过滤后原样发布。于是发布的列表行与宿主自己的冷行来自同一次折叠，没有手写投影。
+- 缓存缺失或折叠失败时，行里只带这份日志能证明的单元格：`sessionListMetadata`，以及存在时的 `title`；缺失的 title 保持未知，不发布为 `null`。
+- 发布失败只记录日志。会话已经落盘并挂接，命令仍报成功，需要时用 `attach` 重新发布；创建、复用和 `attach` 都走同一条挂接与发布路径。
+- `projectionCache` 是可选服务。Web 使用同一个 `api-session/added` 事件接收原生会话，按会话权限转发，客户端按 ID 合并。不为发布摘要激活 Agent。
 
 ## 8. 依赖与安装形态
 
@@ -132,6 +135,7 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - 危险边界：开放 step、开放 turn、开放 compaction、缺 call、缺 result、call 参数不匹配、子代理、image offload、历史工具定义缺失、附件缺失、busy/inbox 非空
 - 工具增删：声明系列 header 复制与 `headerSeq` 重映射、`toolHistory()` 深等、只删除型消息不带 `headerSeq`、缺折叠历史拒绝、被遮蔽且已 reset 的旧系列仍可证、当前系列被遮蔽拒绝
 - 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突
+- 列表行：缓存冷块按 summary 键过滤后原样发布、缺失 title 不发布、发布抛错不影响克隆、缓存抛错降级为日志可证的单元格
 - 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
 - 命令路径：preview 不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
 
