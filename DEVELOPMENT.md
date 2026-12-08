@@ -8,6 +8,8 @@
 - **零模型调用、零工具执行。** 所有工作都是纯数据转换 + 宿主持久化；命令处理器不访问 `llm` 或 `tools` 服务。
 - **严格模式。** 无法证明等价的输入直接拒绝，绝不静默摘要、截断、补造 `tool/result` 或退回全量 fork。
 - **源 Agent 的运行时状态不迁移。** 运行中的工具执行器、审批、后台任务、子代理运行状态仍属于源会话；首版要求源 Agent `status === 'idle'` 且 inbox 为空。
+- **预览与写入共用同一条准备路径。** `preview` 与 `apply` 都走 `prepareClone()`：规划、两份宿主校验、附件可达性、工作区归属、已落盘目标的逐事件前缀复验完全一致，只有写入、冷读回验、挂接三步是 `apply` 独有。因此预览失败的位置就是写入会失败的位置，预览报告的目标 id、工作区、工作目录、标题与统计也与写入逐字一致；唯一无法预览的是并发创建竞态与写盘本身。
+- **命令结果只有一个字段集。** `format.ts` 的 `CloneReport` 决定 preview / 新建 / 复用三种结果的字段与顺序（outcome 行、目标、来源、工作区、工作目录、标题、统计），三个入口不允许各自拼装。这样预览才真的能替代一次写入后才知道结果。
 
 ## 2. 文件
 
@@ -17,10 +19,10 @@
 | `src/source.ts` | 活的切点快照（含 `toolHistory()`）、settled 检查、顶层会话准入、有效状态提取、确定性目标 id |
 | `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息、工具配对与工具声明系列 |
 | `src/preflight.ts` | 写盘前双重宿主校验（含 `toolHistory()`/`requestHeader()` 等价）+ 写后冷读复验 |
-| `src/clone.ts` | 持久化编排、幂等复用、工作区挂接、挂接失败重试 |
+| `src/clone.ts` | 准备路径（`prepareClone`）、预览（`previewSurfaceClone`）、持久化编排、幂等复用、工作区挂接、挂接失败重试 |
 | `src/title.ts` | 源 durable 标题读取、fork 序号递增、避开已占用标题 |
 | `src/attachments.ts` | 可见附件在宿主机文件上的可达性检查 |
-| `src/format.ts` | 命令结果文案（全部多行，供可展开命令卡片使用） |
+| `src/format.ts` | 命令结果文案：唯一的 `CloneReport` 字段集，全部多行，供可展开命令卡片使用 |
 | `src/errors.ts` | 稳定错误码与 `SurfaceCloneError` |
 
 ## 3. 事件重建形状
@@ -145,7 +147,7 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突、PTC 与两种修复结果的落盘回读
 - 列表行：缓存冷块按 summary 键过滤后原样发布、缺失 title 不发布、发布抛错不影响克隆、缓存抛错降级为日志可证的单元格
 - 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
-- 命令路径：preview 不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
+- 命令路径：preview 不写盘、preview 与 apply 的报告体逐字相同（新建与复用两种预览都是）、preview 预告会复用仍不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
 
 尚未自动化的验收（需要真实 Web 宿主）：
 

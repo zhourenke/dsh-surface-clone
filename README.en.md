@@ -22,7 +22,7 @@ Open the session you want to continue. Wait for the current reply and tool calls
 /surface-clone preview
 ```
 
-`Preview only; nothing was written.` means the session passed the checks. Expand the result to see the proposed session ID, the number and size of tool results to be carried over, and how many source records will be left behind.
+`Preview only; nothing was written.` means the session passed the checks. It reports the same fields the command reports when it runs: the target session ID, the source session, the workspace, the working directory, the title, and the counts of turns, steps, tool calls, and tool results. If this cut already has a clone, the preview says the command will reuse it instead of creating one. A preview writes nothing.
 
 When you're ready, send this command on its own in the same session.
 

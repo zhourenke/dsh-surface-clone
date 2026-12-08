@@ -22,7 +22,7 @@ dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 /surface-clone preview
 ```
 
-看到 `Preview only; nothing was written.` 就表示预检通过。展开结果可查看预定的会话 ID、将保留的工具结果数量和大小，以及将省略的源记录数。预览不会创建会话。
+看到 `Preview only; nothing was written.` 就表示预检通过。结果里的字段与真正执行时一致：目标会话 ID、来源会话、所属工作区、工作目录、标题，以及轮次、步骤、工具调用、工具结果的统计。若该切点已经存有克隆，预览会直接说明执行时是复用而不是新建。预览不会写入任何内容。
 
 确认后，在同一个会话里单独发送：
 
