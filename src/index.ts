@@ -16,7 +16,7 @@ import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionHeader } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -39,6 +39,7 @@ import type { ClonePlan } from './plan.js'
 import { preflightPlan } from './preflight.js'
 import { cloneTargetId, snapshotLiveSource } from './source.js'
 import type { LiveAgent } from './source.js'
+import { sourceTitleOf } from './title.js'
 
 export { SurfaceCloneError } from './errors.js'
 export type { SurfaceCloneErrorCode } from './errors.js'
@@ -98,6 +99,40 @@ async function collectTakenTitles(ctx: Context, signal?: AbortSignal): Promise<r
   }
 }
 
+/** Publish the cold row through the Web session controller's existing event. */
+function publishSession(ctx: Context, header: SessionHeader, events: readonly SessionEvent[]): void {
+  // Live sessions already have their own publisher, including running state.
+  if (ctx.sessions.get(header.id) !== undefined) return
+
+  let blank = true
+  let lastPromptAt: number | null = null
+  for (const event of events) {
+    if (event.type === 'turn/start') blank = false
+    if (event.type === 'user/message' && event.data.source.kind === 'user') lastPromptAt = event.time
+  }
+  const summary = {
+    sessionId: header.id,
+    ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
+    updatedAt: Math.max(header.createdAt, lastPromptAt ?? 0),
+    agentAvailable: false,
+    formatStatus: 'current' as const,
+    running: false,
+    blank,
+    ...(header.origin === undefined ? {} : { origin: header.origin }),
+    ...(header.parentSession === undefined ? {} : { parentSessionId: header.parentSession }),
+    projections: {
+      kind: 'cached' as const,
+      asOfSeq: events.at(-1)?.seq ?? -1,
+      values: { title: sourceTitleOf(events) ?? null, sessionListMetadata: { blank, lastPromptAt } },
+    },
+  }
+  // The Web controller is optional. Its event contract is structural and the
+  // host gateway applies the same session access rules as for native forks.
+  const notification = 'api-session/added'
+  const emit = ctx.emit as (event: typeof notification, row: typeof summary) => void
+  emit.call(ctx, notification, summary)
+}
+
 /** Collect the host services used by one command invocation. */
 function dependenciesOf(ctx: Context): CloneDependencies {
   return {
@@ -105,6 +140,7 @@ function dependenciesOf(ctx: Context): CloneDependencies {
     workspaceRegistry: ctx.workspaceRegistry,
     projections: ctx.sessions.messageProjections,
     projectionCache: ctx.get('sessionProjectionCache') as ProjectionCacheLike | undefined,
+    publishSession: (header, events) => publishSession(ctx, header, events),
     attachments: ctx.get('attachments') as AttachmentCheckerLike | undefined,
     titleReader: { list: (signal) => collectTakenTitles(ctx, signal) },
     logger: ctx.logger,

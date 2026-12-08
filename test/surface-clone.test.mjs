@@ -707,11 +707,18 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     const source = basicSource('session-command')
     const ctx = await openStore(root)
     const persistence = ctx.sessionPersistence
-    const { registry, attached } = workspaceFor(source.id)
+    const { registry, workspace, attached, setFailAttach } = workspaceFor(source.id)
     const registered = []
+    const published = []
+    const events = new Context()
+    events.on('api-session/added', (summary) => {
+      assert.ok(workspace.sessionIds.includes(summary.sessionId))
+      published.push(summary)
+    })
     const fakeCtx = {
       commands: { register(definition) { registered.push(definition); return () => {} } },
-      sessions: { messageProjections: [] },
+      sessions: { messageProjections: [], get() { return undefined } },
+      emit: events.emit.bind(events),
       sessionPersistence: persistence,
       workspaceRegistry: registry,
       logger: { warn() {}, error() {} },
@@ -750,7 +757,9 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     assert.equal(preview.kind, 'success')
     assert.match(preview.text, /Preview only/)
     assert.equal((await persistence.list()).length, before)
+    assert.equal(published.length, 0)
 
+    const start = Date.now()
     const created = await registered[0].handler(invocation(''))
     assert.equal(created.kind, 'success')
     assert.match(created.text, /^Created session-[0-9a-f]{8}-/)
@@ -766,6 +775,36 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     assert.equal(attach.kind, 'success')
     assert.match(attach.text, /^Attached session-[0-9a-f]{8}-/)
     assert.ok(attached.includes(targetId))
+    assert.equal(published.length, 3)
+    const stored = await readBack(persistence, targetId)
+    assert.ok(stored.header.createdAt >= start)
+    assert.deepEqual(published[0], {
+      sessionId: targetId,
+      cwd: CWD,
+      updatedAt: stored.header.createdAt,
+      agentAvailable: false,
+      formatStatus: 'current',
+      running: false,
+      blank: false,
+      projections: {
+        kind: 'cached',
+        asOfSeq: stored.events.at(-1).seq,
+        values: {
+          title: null,
+          sessionListMetadata: {
+            blank: false,
+            lastPromptAt: stored.events.findLast((event) => event.type === 'user/message').time,
+          },
+        },
+      },
+    })
+    assert.deepEqual(published, [published[0], published[0], published[0]])
+
+    setFailAttach(true)
+    const failed = await registered[0].handler(invocation(`attach ${String(targetId)}`))
+    assert.equal(failed.kind, 'error')
+    assert.equal(published.length, 3)
+    setFailAttach(false)
 
     const busy = await registered[0].handler(invocation('', 'running'))
     assert.equal(busy.kind, 'error')

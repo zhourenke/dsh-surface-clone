@@ -53,7 +53,7 @@ dsh plugin --profile web remove @zhourenke/dsh-surface-clone
 |---|---|
 | `/surface-clone preview` | 只做检查与规划，报告保留/省略多少，不写盘 |
 | `/surface-clone` 或 `/surface-clone apply` | 创建目标会话（同一源 cut 已存在则复用）并挂到源工作区 |
-| `/surface-clone attach <session-id>` | 只重试挂接一个已经落盘的目标，不再创建 |
+| `/surface-clone attach <session-id>` | 挂接已有会话并重新发布列表行 |
 | `/surface-clone help` | 打印用法 |
 
 命令注册时声明了自由输入提示，Web composer 会把它当作可带参数的 slash command；如果升级后仍把 `/surface-clone preview` 当普通消息发给模型，先确认宿主已重启并刷新页面。宿主侧解析器本身支持参数。
@@ -75,7 +75,7 @@ Source events omitted: 47
 
 目标标题按原生 fork 的规则生成：读取源会话最新的 durable `session/title`，追加或递增末尾序号，并避开列表里已占用的标题。源会话没有 durable 标题时，目标也没有标题；目标仍可正常打开。
 
-目标是**源会话所在工作区**里的一个新会话，不是命令执行时界面当前选中的工作区。若在会话列表里找不到，先切换到源会话所属的工作区并展开该工作区分组；目标的 `createdAt` 是源切点时间，列表可能按时间把它排在较早的位置。宿主侧的会话列表是拉取式的，刚创建后如果分组仍是折叠状态或页面尚未重新连接，刷新一次页面再展开即可。
+新会话会加入**源会话所在的工作区**。创建成功后，Web 侧栏会立即收到新行，默认按最近更新排序，和原生 fork 一样。`/surface-clone attach <session-id>` 可以重新发布已落盘会话的列表行。
 
 同一源 cut 重复执行会复用同一个目标 id，不会产生第二份会话；源日志增长后 cut 变化，会自然得到新的目标 id。挂接失败时错误信息会带上已落盘的目标 id，用 `attach` 重试即可。
 

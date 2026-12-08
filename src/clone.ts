@@ -49,6 +49,8 @@ export interface CloneDependencies {
   readonly projections: readonly SessionMessageProjection[]
   /** Optional persisted-projection cache. */
   readonly projectionCache?: ProjectionCacheLike
+  /** Publish a durable session to the current session list after workspace attachment. */
+  readonly publishSession?: (header: SessionHeader, events: readonly SessionEvent[]) => void
   /** Optional attachment store used to verify visible attachment references. */
   readonly attachments?: AttachmentCheckerLike
   /** Optional durable-title reader used to choose the next fork sequence. */
@@ -149,16 +151,22 @@ async function findWorkspace(
  * Attach one stored target, naming the target id on failure so the caller can
  * retry attachment without creating a second session.
  */
-async function attachTarget(targetId: SessionId, workspace: Workspace): Promise<void> {
+async function attachTarget(
+  dependencies: CloneDependencies,
+  stored: StoredClone,
+  workspace: Workspace,
+): Promise<void> {
+  const { header, events } = stored
   try {
-    await workspace.attachSession(targetId)
+    await workspace.attachSession(header.id)
   } catch (error) {
     throw new SurfaceCloneError(
       'ATTACH_FAILED',
-      `Stored session ${String(targetId)} but could not add it to workspace ${JSON.stringify(workspace.title)}: ${errorText(error)}. Run /surface-clone attach ${String(targetId)} to retry attachment.`,
+      `Stored session ${String(header.id)} but could not add it to workspace ${JSON.stringify(workspace.title)}: ${errorText(error)}. Run /surface-clone attach ${String(header.id)} to retry attachment.`,
       { cause: error },
     )
   }
+  dependencies.publishSession?.(header, events)
 }
 
 /** Reuse one already-stored target after proving its prefix is this exact clone. */
@@ -188,7 +196,7 @@ async function reuseStoredClone(
     title: undefined,
   }
   verifyStoredClone(basePlan, stored.header, stored.events, stored.inheritedEventCount)
-  await attachTarget(plan.header.id, workspace)
+  await attachTarget(dependencies, stored, workspace)
   const title = sourceTitleOf(stored.events)
   return {
     id: plan.header.id,
@@ -220,7 +228,7 @@ export async function createSurfaceClone(
   // must plan to the identical event prefix so a retry can be recognized as
   // the same clone instead of conflicting with it.
   const cutTime = request.sourceEvents[request.sourceEvents.length - 1]?.time ?? request.now ?? Date.now()
-  const createdAt = request.now ?? cutTime
+  const createdAt = request.now ?? Date.now()
   const existing = await dependencies.persistence.stat(
     targetId,
     request.signal === undefined ? undefined : { signal: request.signal },
@@ -309,16 +317,12 @@ export async function createSurfaceClone(
   }
   verifyStoredClone(plan, stored.header, stored.events, stored.inheritedEventCount)
 
-  const cache = dependencies.projectionCache
-  if (cache !== undefined) {
-    try {
-      cache.coldSnapshot(stored.header, SessionLogOffset(0), stored.events)
-    } catch (error) {
-      dependencies.logger?.warn(`surface-clone: projection cache checkpoint failed: ${errorText(error)}`)
-    }
+  try {
+    dependencies.projectionCache?.coldSnapshot(stored.header, SessionLogOffset(0), stored.events)
+  } catch (error) {
+    dependencies.logger?.warn(`surface-clone: projection cache checkpoint failed: ${errorText(error)}`)
   }
-
-  await attachTarget(targetId, workspace)
+  await attachTarget(dependencies, stored, workspace)
   return {
     id: targetId,
     header: stored.header,
@@ -363,7 +367,7 @@ export async function attachExistingClone(
       `No workspace owns the stored session or its working directory ${JSON.stringify(stored.header.cwd)}; session ${String(id)} was not attached.`,
     )
   }
-  await attachTarget(id, workspace)
+  await attachTarget(dependencies, stored, workspace)
   return { header: stored.header, workspace }
 }
 

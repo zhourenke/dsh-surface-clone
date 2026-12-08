@@ -37,6 +37,8 @@ export interface CloneDependencies {
     readonly projections: readonly SessionMessageProjection[];
     /** Optional persisted-projection cache. */
     readonly projectionCache?: ProjectionCacheLike;
+    /** Publish a durable session to the current session list after workspace attachment. */
+    readonly publishSession?: (header: SessionHeader, events: readonly SessionEvent[]) => void;
     /** Optional attachment store used to verify visible attachment references. */
     readonly attachments?: AttachmentCheckerLike;
     /** Optional durable-title reader used to choose the next fork sequence. */

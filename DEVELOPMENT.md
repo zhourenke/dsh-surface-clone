@@ -82,7 +82,7 @@ sha256("dsh-surface-clone:v1:<sourceId>:<eventCount>:<lastEventTime>")[0..16]
 ```
 
 - 目标 id 采用原生 `session-<uuid>` 形状；字节来自 cut 指纹而不是随机源，因此仍是确定性的，同一 cut 会复用同一目标。
-- 事件时间固定取源 cut 的最后一个事件时间，不取墙钟；因此同一 cut 重复规划得到完全相同的事件前缀。
+- 事件时间以源切点的最后一个事件为基准，同一切点可重建相同的事件前缀。新会话 header 的创建时间取墙钟，供 Web 默认按最近更新排序。
 - 已存在目标时，按**不含标题事件**的 surface 前缀逐事件 `isDeepStrictEqual` 复验；通过则复用并确保挂接，不写第二份会话。标题只在新建目标时选择，避免重试时因标题集合变化而把同一目标判成冲突。
 - 目标已被继续对话时，前缀仍然相等；复验通过，后续事件保留。
 - 挂接失败不会回滚已落盘目标；错误信息带目标 id，`/surface-clone attach <id>` 只重试挂接。
@@ -100,13 +100,14 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 → handle.close()
 → open(id, 'read') + read(0)
 → restoreReleasedV4Artifact + Session.create + message deep-equal
-→ workspace.attachSession(id)
 → optional projectionCache.coldSnapshot(header, 0, events)
+→ workspace.attachSession(id)
+→ api-session/added（已落盘的冷会话摘要）
 ```
 
 - `Session.create` 校验消息形状与 surface 折叠；`restoreReleasedV4Artifact` 校验 V4 header、词汇表、生命周期、工具配对与所有权。
 - JSONL 冷读在 `finish()` 里再次跑 `assertReleasedV4Relationships`，所以写后回读是真正的冷读门槛。
-- `projectionCache` 是可选服务：`ctx.get('sessionProjectionCache')`，失败只 warn。
+- `projectionCache` 是可选服务，写回失败仅记录日志。创建、复用和 `attach` 都在工作区写入完成后发布冷会话摘要。Web 使用同一个 `api-session/added` 事件接收原生会话，按会话权限转发，客户端按 ID 合并。不为发布摘要激活 Agent。
 
 ## 8. 依赖与安装形态
 
@@ -130,7 +131,7 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 
 尚未自动化的验收（需要真实 Web 宿主）：
 
-- 重启 DSH 后新会话出现在列表并能继续对话
+- 已连接的 Web 页面立即显示命令创建的会话，以及用 `attach` 重发的旧会话。刷新后仍能找到并打开会话
 - 固定模型/预设/工具/运行时输入下，源与目标的下一条相同 prompt 的有效 provider 请求等价
 - 真实 provider 路由可用性（源模型必须仍在目标部署中）
 
