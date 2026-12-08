@@ -24,7 +24,7 @@
 
 ## 3. 事件重建形状
 
-最小事件形状（每个 step 的 `turn`/`step` 由规划器按新编号重写）：
+最小事件形状（`turn`/`step` 编号连续，但分组按 surface 节点原属的源 turn/step 重建）：
 
 ```text
 [model/selection]          log-only, 最新有效选择
@@ -45,8 +45,9 @@ turn/end {kind:'completed'}
 规划器按 surface 节点顺序遍历，规则：
 
 - `system` 必须是第一个 surface 节点；否则先插一条空 system 保护头。空 system 不产生模型消息。
-- `user` 出现在 assistant 之后时关闭当前 turn，开下一个 turn；多条连续 user 留在同一 step。
-- 同一 turn 内连续 assistant（中间没有 user）推进到下一个 step。
+- 每个 surface 节点按源日志中它所在位置解出源 turn/step：`turn/start` 切换 turn，`step/start` 切换 step。源 turn 变化时关闭当前 step/turn 并开新 turn；仅 step 变化时在同一 turn 内关闭旧 step、开新 step。因此回合中途注入的 user 消息不会另起 turn。
+- 投影后的 system 头可能来自较晚的源 turn（例如 compaction 替换了 prompt）。它作为目标的第一个节点固定锚定 turn 1/step 1，避免把后续较早的 user 节点误判为回退。
+- 多条连续 user、或 assistant 之后仍在同一源 step 的 user，都留在当前 step。
 - assistant 的 `tool-call` block 按内容顺序查找源 `tool/call`，校验 `name` 与 `arguments` 完全一致后重发射；`tool/result` 按 surface 顺序发射，确保并行工具的结果顺序与源一致。
 - step 关闭前所有 call 必须已经 resolve；否则 `TOOL_CALL_UNRESOLVED`。
 - compaction 检查点就是当前 surface 上的 `user/message`，按普通 append 放回实际位置，`source`（含 `compact-checkpoint` 标记）原样保留；`sourceEventSeqs` 丢弃（旧 seq 不再合法）。
@@ -72,10 +73,12 @@ turn/end {kind:'completed'}
 目标 id 是确定性的：
 
 ```text
-sha256("dsh-surface-clone:v1:<sourceId>:<eventCount>:<lastEventTime>")[0..32]
-→ "session-clone-<32 hex>"
+sha256("dsh-surface-clone:v1:<sourceId>:<eventCount>:<lastEventTime>")[0..16]
+→ set UUID v4 version/variant bits
+→ "session-<8-4-4-4-12 hex>"
 ```
 
+- 目标 id 采用原生 `session-<uuid>` 形状；字节来自 cut 指纹而不是随机源，因此仍是确定性的，同一 cut 会复用同一目标。
 - 事件时间固定取源 cut 的最后一个事件时间，不取墙钟；因此同一 cut 重复规划得到完全相同的事件前缀。
 - 已存在目标时，按前缀逐事件 `isDeepStrictEqual` 复验；通过则复用并确保挂接，不写第二份会话。
 - 目标已被继续对话时，前缀仍然相等；复验通过，后续事件保留。

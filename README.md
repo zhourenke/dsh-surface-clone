@@ -10,6 +10,7 @@
 
 - 当前系统提示、用户消息、assistant 消息、工具结果按原顺序重建
 - 原生工具调用与结果保持同 step 配对，工具输出不裁剪
+- turn/step 分组按 surface 节点原属的源位置重建，不因回合中途注入的用户消息另起 turn
 - 标准 compaction 检查点保留在它实际所在的 surface 位置
 - 被遮蔽的历史、失败尝试、重试、权限/审批、运行状态不进入目标日志
 
@@ -58,8 +59,10 @@ dsh plugin --profile web remove @zhourenke/dsh-surface-clone
 成功时返回类似：
 
 ```text
-Created session-clone-… in workspace "CreatePlugin": 12 visible node(s) -> 18 event(s); 3 tool call(s) / 3 result(s) (128.0 KiB); 47 source event(s) omitted.
+Created session-1f0a… in workspace "CreatePlugin": 12 visible node(s) -> 18 event(s); 3 tool call(s) / 3 result(s) (128.0 KiB); 47 source event(s) omitted.
 ```
+
+目标是**源会话所在工作区**里的一个新会话，不是命令执行时界面当前选中的工作区。若在会话列表里找不到，先切换到源会话所属的工作区；目标的 `createdAt` 是源切点时间，列表可能按时间把它排在较早的位置。
 
 同一源 cut 重复执行会复用同一个目标 id，不会产生第二份会话；源日志增长后 cut 变化，会自然得到新的目标 id。挂接失败时错误信息会带上已落盘的目标 id，用 `attach` 重试即可。
 
@@ -77,10 +80,12 @@ Created session-clone-… in workspace "CreatePlugin": 12 visible node(s) -> 18 
 拒绝（给出具体原因，不会静默摘要或截断）：
 
 - 运行中的 turn/step、排队消息、未结束的 compaction
-- 子代理会话、`developer/message`（动态工具增删）
+- 子代理会话、含 `developer/message`（动态工具增删）的会话
 - `image/offload`、PTC dispatch、`TOOL_NOT_STARTED` 修复结果
 - 缺失或不匹配的 tool 配对、缺失的可见附件
 - 历史工具名不在最新 `request/header` 中（无法证明工具定义等价）
+
+`developer/message` 不是普通聊天文本，而是模型可见的增量工具变更记录：其中的 `tool-addition` 块绑定到历史上的某个 `request/header`，`tool-removal` 块也会改变模型当时可见的工具表。本版只发射一个最新 header，无法在不改变模型可见工具表的前提下重映射这些历史引用；静默丢弃它们会让目标看起来正常、实际却和源会话不同，因此选择明确拒绝。要支持这类会话，需要重放整段 header 序列并逐点校验工具调用所属的 header，这属于后续版本。
 
 ## 已知限制
 
@@ -89,7 +94,6 @@ Created session-clone-… in workspace "CreatePlugin": 12 visible node(s) -> 18 
 - 目标恢复后的第一次请求会重新装配 system prompt 和工具表；动态上下文、时间、插件注入与源会话可能不同，因此不能保证首请求逐字节相同，也不能保证 provider 缓存命中。
 - 源会话使用的 provider/model 必须仍然可用；目标按源 header 记录的模型路由继续。
 - 首版只支持当前已打开、空闲、已闭合的普通 V4 会话；崩溃后带未闭合 turn 的日志需要先让宿主恢复收尾。
-- 长会话里由 MCP/工具集切换产生的 `developer/message`（工具增删）会让该会话被拒绝；首版不重映射历史工具增删。
 - 同一源 cut 固定映射到一个目标 id；如果确实需要同一 cut 的第二份副本，请先让源日志增长（例如追加一条消息）再执行。
 
 ## 验证
