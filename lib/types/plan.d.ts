@@ -28,6 +28,10 @@ export interface CloneStats {
     readonly toolResultCount: number;
     /** UTF-8 bytes of JSON-encoded visible tool-result content. */
     readonly toolResultBytes: number;
+    /** Visible repaired tool results whose call never recorded a start. */
+    readonly toolRepairCount: number;
+    /** Programmatic tool-dispatch records copied with their root call. */
+    readonly ptcDispatchCount: number;
     /** Compaction checkpoints preserved as ordinary user messages. */
     readonly checkpointCount: number;
     /** Historical `request/header` events copied so the tool history folds identically. */
@@ -41,8 +45,14 @@ export interface ClonePlan {
     readonly header: SessionHeader;
     /** Dense target event log, contiguous from seq 0. */
     readonly events: readonly SessionEvent[];
-    /** Exact source messages this candidate must reproduce. */
+    /** Exact messages the source session derives at this cut. */
     readonly sourceMessages: readonly Message[];
+    /**
+     * Messages the candidate must derive: `sourceMessages` in surface order, with
+     * the one identity the host forces a clone to re-mint (a fork-repaired tool
+     * result) replaced by the identity the candidate writes.
+     */
+    readonly targetMessages: readonly Message[];
     /** Source surface fold used to build the candidate. */
     readonly sourceSurface: SurfaceFoldResult;
     /** Source tool history the candidate must reproduce, when one was supplied. */

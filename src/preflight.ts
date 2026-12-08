@@ -50,10 +50,12 @@ export function preflightPlan(plan: ClonePlan): void {
     )
   }
   const messages = session.deriveMessages()
-  if (!isDeepStrictEqual(messages, plan.sourceMessages)) {
+  // `targetMessages` is the source surface with the identities the host forces a
+  // clone to re-mint already resolved, so this stays an exact comparison.
+  if (!isDeepStrictEqual(messages, plan.targetMessages)) {
     throw new SurfaceCloneError(
       'PREFLIGHT_MESSAGE_MISMATCH',
-      `The candidate log derives ${messages.length} message(s), but the source surface has ${plan.sourceMessages.length} (or their content differs).`,
+      `The candidate log derives ${messages.length} message(s), but the source surface has ${plan.targetMessages.length} (or their content differs).`,
     )
   }
   // A session that told the model about tool changes must fold to exactly the
@@ -155,7 +157,7 @@ export function verifyStoredClone(
   // or later continued events. A title-only tail cannot change the surface, so
   // it still gets the exact message comparison.
   const onlyTitleTail = tail.every(event => String(event.type) === 'session/title')
-  if ((events.length === plan.events.length || onlyTitleTail) && !isDeepStrictEqual(messages, plan.sourceMessages)) {
+  if ((events.length === plan.events.length || onlyTitleTail) && !isDeepStrictEqual(messages, plan.targetMessages)) {
     throw new SurfaceCloneError(
       'TARGET_UNREADABLE',
       'The stored target derives different messages than the source surface after the disk round-trip.',

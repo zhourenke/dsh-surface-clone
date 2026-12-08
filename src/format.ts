@@ -34,6 +34,8 @@ export function formatStats(stats: CloneStats): string {
     `Tool calls: ${stats.toolCallCount}`,
     `Tool results: ${stats.toolResultCount} (${formatBytes(stats.toolResultBytes)})`,
     `Source events omitted: ${stats.sourceDroppedEventCount}`,
+    ...(stats.toolRepairCount > 0 ? [`Repaired tool calls: ${stats.toolRepairCount}`] : []),
+    ...(stats.ptcDispatchCount > 0 ? [`Programmatic sub-calls: ${stats.ptcDispatchCount}`] : []),
     ...(stats.checkpointCount > 0 ? [`Compaction checkpoints: ${stats.checkpointCount}`] : []),
     ...(stats.developerMessageCount > 0 ? [`Tool-change messages: ${stats.developerMessageCount}`] : []),
     ...(stats.requestHeaderCount > 1 ? [`Historical request headers: ${stats.requestHeaderCount}`] : []),

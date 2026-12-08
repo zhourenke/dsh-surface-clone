@@ -58,6 +58,10 @@ export interface CloneStats {
   readonly toolResultCount: number
   /** UTF-8 bytes of JSON-encoded visible tool-result content. */
   readonly toolResultBytes: number
+  /** Visible repaired tool results whose call never recorded a start. */
+  readonly toolRepairCount: number
+  /** Programmatic tool-dispatch records copied with their root call. */
+  readonly ptcDispatchCount: number
   /** Compaction checkpoints preserved as ordinary user messages. */
   readonly checkpointCount: number
   /** Historical `request/header` events copied so the tool history folds identically. */
@@ -72,8 +76,14 @@ export interface ClonePlan {
   readonly header: SessionHeader
   /** Dense target event log, contiguous from seq 0. */
   readonly events: readonly SessionEvent[]
-  /** Exact source messages this candidate must reproduce. */
+  /** Exact messages the source session derives at this cut. */
   readonly sourceMessages: readonly Message[]
+  /**
+   * Messages the candidate must derive: `sourceMessages` in surface order, with
+   * the one identity the host forces a clone to re-mint (a fork-repaired tool
+   * result) replaced by the identity the candidate writes.
+   */
+  readonly targetMessages: readonly Message[]
   /** Source surface fold used to build the candidate. */
   readonly sourceSurface: SurfaceFoldResult
   /** Source tool history the candidate must reproduce, when one was supplied. */
@@ -133,6 +143,128 @@ function contentBytes(message: Message): number {
   return Buffer.byteLength(JSON.stringify(message.content), 'utf8')
 }
 
+/** Identity prefixes the host writes for a repaired unanswered tool request. */
+const FORKED_REPAIR_PREFIX = 'forked-tool-result-'
+const INTERRUPTED_REPAIR_PREFIX = 'interrupted-tool-result-'
+
+/** What a repaired tool result states about the call it settles. */
+interface ToolRepairFact {
+  /** The advertised call this result settles. */
+  readonly callId: string
+  /**
+   * The identity embeds the result's own event sequence, which every clone
+   * renumbers, so the clone must re-mint that suffix. The crash form does not
+   * embed a sequence and is copied verbatim.
+   */
+  readonly sequenceBound: boolean
+}
+
+/** A repair scan either yields the facts or the reason it cannot be reproduced. */
+type RepairScan = { readonly ok: true; readonly fact: ToolRepairFact } | { readonly ok: false; readonly reason: string }
+
+/**
+ * Recognise the durable shape of a repaired unanswered tool request.
+ *
+ * A fork cut or a crash inside a step leaves an advertised `tool-call` block
+ * with no `tool/call` record. The host settles that request with a synthetic
+ * error result whose identity names the cause, and the V4 validator accepts
+ * exactly those two identities. The clone therefore has to copy the recorded
+ * result instead of inventing a call; this scan proves the recorded result is
+ * in one of those shapes.
+ * @param event - candidate source event.
+ * @returns the repair facts, undefined for an ordinary result, or the refusal reason.
+ */
+function scanToolRepair(event: SessionEvent): RepairScan | undefined {
+  if (event.type !== 'tool/result') return undefined
+  const data = event.data as {
+    error?: { name?: unknown; code?: unknown }
+    message?: { id?: unknown; isError?: unknown; toolCallId?: unknown; source?: { callId?: unknown } }
+  }
+  if (data.error?.code !== 'TOOL_NOT_STARTED') return undefined
+  const refuse = (reason: string): RepairScan => ({ ok: false, reason })
+  if (data.error.name !== 'ToolNotStartedError') return refuse('its error name is not ToolNotStartedError')
+  if (data.message?.isError !== true) return refuse('its message is not an error message')
+  if ((event as { sourceEventSeqs?: unknown }).sourceEventSeqs !== undefined) {
+    return refuse('it also declares shadowed source events')
+  }
+  const callId = data.message.toolCallId
+  if (typeof callId !== 'string' || callId.length === 0) return refuse('it names no repaired tool call')
+  const id = typeof data.message.id === 'string' ? data.message.id : ''
+  const forked = `${FORKED_REPAIR_PREFIX}${callId}-`
+  const interrupted = `${INTERRUPTED_REPAIR_PREFIX}${callId}-`
+  const prefix = id.startsWith(forked) ? forked : id.startsWith(interrupted) ? interrupted : undefined
+  if (prefix === undefined) {
+    return refuse(`its message id ${JSON.stringify(id)} is neither a fork nor a crash repair identity`)
+  }
+  const suffix = id.slice(prefix.length)
+  if (!/^(?:0|[1-9]\d*)$/u.test(suffix) || !Number.isSafeInteger(Number(suffix))) {
+    return refuse(`its message id ${JSON.stringify(id)} does not end in a safe event sequence`)
+  }
+  const sourceCallId = data.message.source?.callId
+  if (prefix === forked && sourceCallId !== callId) {
+    return refuse('its fork identity names a different call than its message source')
+  }
+  return { ok: true, fact: { callId, sequenceBound: prefix === forked } }
+}
+
+/**
+ * Prove one root call's dispatch records form the lifecycle the V4 validator
+ * expects: one start per sub-call, each settle matching a start, and every
+ * started sub-call settled.
+ * @param bucket - records sharing one `rootCallId`, in source order.
+ * @throws {SurfaceCloneError} when a record cannot be reproduced.
+ */
+function assertDispatchLifecycle(bucket: readonly SessionEvent[]): void {
+  const started = new Set<string>()
+  const settled = new Set<string>()
+  for (const event of bucket) {
+    const data = event.data as { subCallId?: unknown }
+    const sub = typeof data.subCallId === 'string' ? data.subCallId : undefined
+    if (sub === undefined) {
+      throw new SurfaceCloneError(
+        'UNSUPPORTED_PTC',
+        `The programmatic dispatch record at source seq ${event.seq} names no sub-call.`,
+      )
+    }
+    if (event.type === ('tool/ptc-dispatch-start' as string)) {
+      if (started.has(sub)) {
+        throw new SurfaceCloneError('UNSUPPORTED_PTC', `Programmatic sub-call ${sub} starts twice in the source log.`)
+      }
+      started.add(sub)
+    } else {
+      if (!started.has(sub) || settled.has(sub)) {
+        throw new SurfaceCloneError(
+          'UNSUPPORTED_PTC',
+          `Programmatic sub-call ${sub} settles without one matching start.`,
+        )
+      }
+      settled.add(sub)
+    }
+  }
+  const open = [...started].find((sub) => !settled.has(sub))
+  if (open !== undefined) {
+    throw new SurfaceCloneError(
+      'UNSUPPORTED_PTC',
+      `Programmatic sub-call ${open} has no settled record in the source log; strict mode refuses a clone that would show it as still running.`,
+    )
+  }
+}
+
+/** One advertised tool call awaiting the record that settles it. */
+type PendingCall =
+  | {
+    readonly started: true
+    readonly name: string
+    readonly arguments: string
+    readonly call: SessionEvent<'tool/call'>
+  }
+  | {
+    readonly started: false
+    readonly name: string
+    readonly arguments: string
+    readonly sequenceBound: boolean
+  }
+
 /**
  * Build one candidate log from the current source surface.
  *
@@ -144,7 +276,7 @@ function contentBytes(message: Message): number {
  * @throws {SurfaceCloneError} when the source shape cannot be reproduced strictly.
  */
 export function planSurfaceClone(input: PlanInput): ClonePlan {
-  assertSupportedSource(input.sourceHeader, input.sourceEvents)
+  assertSupportedSource(input.sourceHeader)
   assertSettledSource(input.sourceEvents)
   // Developer tool-change messages are reproduced against historical request
   // headers. Their correctness hinges on the folded tool-declaration history,
@@ -183,9 +315,14 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   const messageAt = (event: SessionEvent): Message | null =>
     deriveEventMessage(event, sourceSurface.projectedMessages)
   const sourceMessages: Message[] = []
+  // The source sequence each expected message came from, so a message whose
+  // identity the clone is forced to re-mint can be replaced in place.
+  const sourceMessageSeqs: number[] = []
   for (const event of nodeEvents) {
     const message = messageAt(event)
-    if (message !== null) sourceMessages.push(message)
+    if (message === null) continue
+    sourceMessages.push(message)
+    sourceMessageSeqs.push(event.seq)
   }
 
   // The source turn/step a surface node originally belonged to. User messages
@@ -223,6 +360,40 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
       )
     }
     calls.set(event.data.callId, event)
+  }
+
+  // A repaired request has no `tool/call` record at all: the recorded result is
+  // the only evidence the call existed. Collect those results so an advertised
+  // block can be recognised instead of reported as a missing call.
+  const repairs = new Map<string, RepairScan>()
+  for (const event of input.sourceEvents) {
+    const scan = scanToolRepair(event)
+    if (scan === undefined) continue
+    const callId = (event.data as { message: { toolCallId: string } }).message.toolCallId
+    if (calls.has(callId)) continue
+    repairs.set(callId, scan)
+  }
+
+  // Programmatic tool dispatch records are log-only: the model never sees them,
+  // but the conversation view nests them under their root call and the todo
+  // history folds the ones named `todo_write`. They are keyed by `rootCallId` so
+  // a nested dispatch stays with the outermost call the surface still shows; the
+  // lifecycle is proved only for the records that are actually copied.
+  const dispatchesByRoot = new Map<string, SessionEvent[]>()
+  for (const event of input.sourceEvents) {
+    const type: string = event.type
+    if (type !== 'tool/ptc-dispatch-start' && type !== 'tool/ptc-dispatch') continue
+    const data = event.data as { rootCallId?: unknown }
+    const root = typeof data.rootCallId === 'string' ? data.rootCallId : undefined
+    if (root === undefined) {
+      throw new SurfaceCloneError(
+        'UNSUPPORTED_PTC',
+        `The programmatic dispatch record at source seq ${event.seq} names no root call.`,
+      )
+    }
+    const bucket = dispatchesByRoot.get(root)
+    if (bucket === undefined) dispatchesByRoot.set(root, [event])
+    else bucket.push(event)
   }
 
   const state = effectiveState(input.sourceEvents)
@@ -288,7 +459,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   let sourceTurn: number | undefined
   let sourceStep: number | undefined
   let synthesized = 0
-  const pending = new Map<string, { name: string; arguments: string; call: SessionEvent<'tool/call'> }>()
+  const pending = new Map<string, PendingCall>()
 
   const openTurn = (atSourceTurn: number, at: number): void => {
     if (turnOpen) return
@@ -398,9 +569,14 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   let toolCallCount = 0
   let toolResultCount = 0
   let toolResultBytes = 0
+  let toolRepairCount = 0
+  let ptcDispatchCount = 0
   let checkpointCount = 0
   let requestHeaderCount = 0
   let developerMessageCount = 0
+  // Source seq → the identity the candidate writes, for a repaired result whose
+  // fork identity embeds a renumbered sequence.
+  const repairRewrites = new Map<number, MessageId>()
   const usedToolNames = new Set<string>()
 
   // Historical request headers are log-only: they never change the surface, but
@@ -557,10 +733,33 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
           if (block.type !== 'tool-call') continue
           const call = calls.get(block.id)
           if (call === undefined) {
-            throw new SurfaceCloneError(
-              'TOOL_CALL_MISSING',
-              `The assistant advertised tool call ${String(block.id)} but the source log has no matching tool/call record.`,
-            )
+            // A repaired request has no start record: the recorded synthetic
+            // result is what proves the call existed, so the block is kept and
+            // the result is copied without a `tool/call`.
+            const repair = repairs.get(block.id)
+            if (repair === undefined) {
+              throw new SurfaceCloneError(
+                'TOOL_CALL_MISSING',
+                `The assistant advertised tool call ${String(block.id)} but the source log has no matching tool/call record.`,
+              )
+            }
+            if (!repair.ok) {
+              throw new SurfaceCloneError(
+                'UNSUPPORTED_TOOL_REPAIR',
+                `The repaired tool result for ${String(block.id)} cannot be reproduced exactly: ${repair.reason}.`,
+              )
+            }
+            if (pending.has(block.id)) {
+              throw new SurfaceCloneError('TOOL_CALL_DUPLICATE', `Tool call ${String(block.id)} was advertised twice.`)
+            }
+            pending.set(block.id, {
+              started: false,
+              name: block.name,
+              arguments: block.arguments,
+              sequenceBound: repair.fact.sequenceBound,
+            })
+            usedToolNames.add(block.name)
+            continue
           }
           if (call.data.name !== block.name || call.data.arguments !== block.arguments) {
             throw new SurfaceCloneError(
@@ -575,7 +774,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
           // so the pair keeps the source's own interleaving: the source records
           // one call per execution start, which can be later than the previous
           // call's result.
-          pending.set(block.id, { name: call.data.name, arguments: call.data.arguments, call })
+          pending.set(block.id, { started: true, name: call.data.name, arguments: call.data.arguments, call })
           usedToolNames.add(call.data.name)
           toolCallCount += 1
         }
@@ -635,7 +834,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
         }
         const settled = pending.get(derived.toolCallId)
         pending.delete(derived.toolCallId)
-        if (settled !== undefined) {
+        if (settled !== undefined && settled.started) {
           push(
             'tool/call',
             {
@@ -649,8 +848,34 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
             settled.call.time,
           )
           copied.add(settled.call.seq)
+          // The root call is the enclosure of every programmatic sub-dispatch, so
+          // they land between the call and its result exactly as in the source.
+          const bucket = dispatchesByRoot.get(derived.toolCallId)
+          if (bucket !== undefined) {
+            assertDispatchLifecycle(bucket)
+            for (const dispatch of bucket) {
+              pushLogOnly(dispatch.type, cloneJson(dispatch.data), dispatch.time)
+              copied.add(dispatch.seq)
+              ptcDispatchCount += 1
+            }
+          }
         }
-        const message = cloneJson(derived)
+        let message = cloneJson(derived)
+        if (settled !== undefined && !settled.started) {
+          // The repair identity is the only message identity the clone re-mints:
+          // the fork form embeds the result's own sequence, and the host requires
+          // a stored result to carry its own. The rewrite is recorded so the
+          // expected surface states the same identity the candidate writes.
+          if (settled.sequenceBound) {
+            const id = message.id as string
+            message = {
+              ...message,
+              id: `${id.slice(0, id.lastIndexOf('-') + 1)}${seq}` as unknown as MessageId,
+            }
+            repairRewrites.set(event.seq, message.id)
+          }
+          toolRepairCount += 1
+        }
         const data: Record<string, unknown> = { turn, step, message }
         if (event.data.error !== undefined) data['error'] = cloneJson(event.data.error)
         if (event.data.meta !== undefined) data['meta'] = cloneJson(event.data.meta)
@@ -729,15 +954,24 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     toolCallCount,
     toolResultCount,
     toolResultBytes,
+    toolRepairCount,
+    ptcDispatchCount,
     checkpointCount,
     requestHeaderCount,
     developerMessageCount,
   }
+  // The expected surface is the source's, except for the one identity the host
+  // forces a clone to mint for itself.
+  const targetMessages = sourceMessages.map((message, index) => {
+    const rewritten = repairRewrites.get(sourceMessageSeqs[index] ?? -1)
+    return rewritten === undefined ? message : { ...message, id: rewritten }
+  })
   const sourceRequestHeader = (state.requestHeader?.data as { header?: EpochHeader } | undefined)?.header
   return {
     header,
     events,
     sourceMessages,
+    targetMessages,
     sourceSurface,
     ...(input.sourceToolHistory === undefined ? {} : { sourceToolHistory: input.sourceToolHistory }),
     ...(sourceRequestHeader === undefined ? {} : { sourceRequestHeader }),

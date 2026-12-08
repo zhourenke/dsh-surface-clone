@@ -68,12 +68,16 @@ export interface SourceSnapshot {
  */
 export declare function snapshotLiveSource(agent: LiveAgent): SourceSnapshot;
 /**
- * Refuse log shapes strict mode cannot reproduce without inventing state.
+ * Refuse a source that cannot become an independent top-level session.
+ *
+ * Everything else is decided per surface node by the planner: a log-only record
+ * whose visible node is copied (image offload marks, PTC sub-call dispatch,
+ * repaired tool results) travels with that node, and one whose node is shadowed
+ * is left behind with the rest of the omitted history.
  * @param header - source header.
- * @param events - complete source log.
  * @throws {SurfaceCloneError} naming the first unsupported feature.
  */
-export declare function assertSupportedSource(header: SessionHeader, events: readonly SessionEvent[]): void;
+export declare function assertSupportedSource(header: SessionHeader): void;
 /**
  * Prove the source log is settled: no open turn, step, or compaction.
  * @param events - complete source log.

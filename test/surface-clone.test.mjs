@@ -705,6 +705,295 @@ test('a tool-result replacement contributes its current visible content, not the
   assert.ok(!JSON.stringify(plan.events).includes('ORIGINAL-CONTENT-THAT-MUST-NOT-SURVIVE'))
 })
 
+// ---------------------------------------------------------------------------
+// Log-only records that travel with a retained surface node
+// ---------------------------------------------------------------------------
+
+/** The host's image-offload projection, reduced to its durable decision. */
+const OFFLOAD_PROJECTION = {
+  type: 'image/offload',
+  project(event, context) {
+    const messages = new Map()
+    for (const target of event.data.targets) {
+      const source = context.events[target.seq - context.baseSeq]
+      const message = context.messages.get(target.seq)
+        ?? (source.type === 'user/message' ? source.data : source.data.message)
+      let imageIndex = 0
+      let selected = 0
+      const visit = (blocks) => {
+        let next
+        for (const [index, block] of blocks.entries()) {
+          let projected = block
+          if (block.type === 'image') {
+            if (imageIndex === target.imageIndexes[selected]) {
+              projected = { ...block, offloaded: true }
+              selected += 1
+            }
+            imageIndex += 1
+          }
+          if (projected !== block) next ??= blocks.slice(0, index)
+          next?.push(projected)
+        }
+        return next ?? blocks
+      }
+      messages.set(target.seq, { ...message, content: visit(message.content) })
+    }
+    return messages
+  },
+}
+
+const IMAGE_ONE = { attachmentId: 'att-image-one', mediaType: 'image/png', bytes: 68, width: 2, height: 2, name: 'one.png' }
+const IMAGE_TWO = { attachmentId: 'att-image-two', mediaType: 'image/jpeg', bytes: 96, width: 3, height: 2, name: 'two.png' }
+
+/** A settled turn whose retained user message carries two input images, both retired. */
+function imageSource(id = 'session-images') {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', {
+    id: 'msg-user-images',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [
+      { type: 'text', text: 'compare these two renders' },
+      { type: 'image', attachment: IMAGE_ONE },
+      { type: 'image', attachment: IMAGE_TWO },
+    ],
+  }, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  // The route rejected the image bytes twice, retiring one occurrence per retry.
+  f.add('image/offload', { targets: [{ seq: SessionSeq(3), imageIndexes: [0] }] })
+  f.add('image/offload', { targets: [{ seq: SessionSeq(3), imageIndexes: [1] }] })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT2, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  return { id, header: f.header(id), events: f.events }
+}
+
+const NOT_STARTED_TEXT = 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.'
+const FORKED_NOT_STARTED_TEXT = 'The history inherited by this branch has no record of this tool call starting. The parent session may have executed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.'
+
+/** A settled turn whose advertised call never recorded a start, only a repair result. */
+function repairSource(kind, id) {
+  const f = fixture()
+  // Log-only records the clone does not copy keep the source and the target
+  // sequences apart, so a re-minted identity is visible.
+  f.add('permission/preset', { preset: 'danger-full-access' })
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: TOOLS },
+    reason: 'initial',
+  })
+  f.add('assistant/attempt', { turn: 1, step: 1, stream: [] })
+  f.add('assistant/message', {
+    turn: 1,
+    step: 1,
+    stream: [],
+    message: {
+      id: 'msg-assistant-repair',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'provider-a', model: 'model-a' },
+      content: [{ type: 'tool-call', id: 'call-repair', name: 'read', arguments: '{"path":"b.txt"}' }],
+    },
+  }, { surfaceOp: 'append' })
+  const resultSeq = f.events.length
+  f.add('tool/result', {
+    turn: 1,
+    step: 1,
+    message: {
+      id: `${kind}-tool-result-call-repair-${resultSeq}`,
+      role: 'tool',
+      toolCallId: 'call-repair',
+      isError: true,
+      source: { kind: 'tool', callId: 'call-repair' },
+      content: [{ type: 'text', text: kind === 'forked' ? FORKED_NOT_STARTED_TEXT : NOT_STARTED_TEXT }],
+    },
+    error: { name: 'ToolNotStartedError', code: 'TOOL_NOT_STARTED' },
+  }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  return { id, header: f.header(id), events: f.events }
+}
+
+const TOOL_RUN_CODE = { name: 'run_code', description: 'run a program', parameters: { type: 'object', properties: {} } }
+const RUN_CODE_ARGS = '{"code":"print(1)"}'
+
+/** A settled turn whose `run_code` call dispatched one tool and one nested sub-call. */
+function dispatchSource(id = 'session-ptc') {
+  const f = fixture()
+  const dispatch = (type, parentCallId, subCallId, name, args, text) => f.add(type, {
+    rootCallId: 'call-rc',
+    parentCallId,
+    subCallId,
+    name,
+    arguments: args,
+    ...(type === 'tool/ptc-dispatch' ? { isError: false, content: [{ type: 'text', text }] } : {}),
+  })
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('request/header', {
+    header: { config: { provider: 'provider-a', model: 'model-a' }, tools: [...TOOLS, TOOL_RUN_CODE] },
+    reason: 'initial',
+  })
+  f.add('assistant/message', {
+    turn: 1,
+    step: 1,
+    stream: [],
+    message: {
+      id: 'msg-assistant-ptc',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'provider-a', model: 'model-a' },
+      content: [{ type: 'tool-call', id: 'call-rc', name: 'run_code', arguments: RUN_CODE_ARGS }],
+    },
+  }, { surfaceOp: 'append' })
+  f.add('tool/call', { turn: 1, step: 1, callId: 'call-rc', name: 'run_code', arguments: RUN_CODE_ARGS })
+  dispatch('tool/ptc-dispatch-start', 'call-rc', 'call-rc:ptc:1', 'read', { path: 'a.txt' })
+  dispatch('tool/ptc-dispatch', 'call-rc', 'call-rc:ptc:1', 'read', { path: 'a.txt' }, 'file body')
+  dispatch('tool/ptc-dispatch-start', 'call-rc:ptc:1', 'call-rc:ptc:1:ptc:1', 'todo_write', { todos: [] })
+  dispatch('tool/ptc-dispatch', 'call-rc:ptc:1', 'call-rc:ptc:1:ptc:1', 'todo_write', { todos: [] }, 'ok')
+  f.add('tool/result', {
+    turn: 1,
+    step: 1,
+    message: {
+      id: 'msg-tool-rc',
+      role: 'tool',
+      toolCallId: 'call-rc',
+      source: { kind: 'tool', callId: 'call-rc' },
+      content: [{ type: 'text', text: 'done' }],
+    },
+  }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  return { id, header: f.header(id), events: f.events }
+}
+
+function planWith(source, projections, target = 'session-target') {
+  return planSurfaceClone({
+    sourceId: source.id,
+    sourceHeader: source.header,
+    sourceEvents: source.events,
+    projections,
+    targetId: SessionId(target),
+    createdAt: 1_700_000_100_000,
+    now: 1_700_000_100_000,
+  })
+}
+
+test('an offloaded image block is materialized into the cloned message', () => {
+  const source = imageSource()
+  const plan = planWith(source, [OFFLOAD_PROJECTION], 'session-images-clone')
+  preflightPlan(plan)
+  const user = plan.sourceMessages.find((message) => message.id === 'msg-user-images')
+  assert.equal(user.content[1].offloaded, true)
+  assert.equal(user.content[2].offloaded, true)
+  const cloned = plan.events.find((event) => event.type === 'user/message')
+  assert.equal(cloned.data.content[0].text, 'compare these two renders')
+  assert.equal(cloned.data.content[1].offloaded, true)
+  assert.equal(cloned.data.content[2].offloaded, true)
+  // The decision never enters the target: the block itself carries it.
+  assert.equal(plan.events.some((event) => String(event.type) === 'image/offload'), false)
+  assert.deepEqual(plan.targetMessages, plan.sourceMessages)
+  const derived = Session.create(plan.header.id, plan.events, plan.header).deriveMessages()
+  assert.deepEqual(derived, plan.targetMessages)
+})
+
+test('a crashed tool request is repaired from its recorded result', () => {
+  const source = repairSource('interrupted', 'session-repair-crash')
+  const plan = planOf(source, 'session-repair-crash-clone')
+  preflightPlan(plan)
+  assert.equal(plan.events.some((event) => String(event.type) === 'tool/call'), false)
+  const result = plan.events.find((event) => String(event.type) === 'tool/result')
+  assert.match(String(result.data.message.id), /^interrupted-tool-result-call-repair-\d+$/u)
+  assert.deepEqual(result.data.error, { name: 'ToolNotStartedError', code: 'TOOL_NOT_STARTED' })
+  assert.equal(plan.stats.toolRepairCount, 1)
+  assert.equal(plan.stats.toolCallCount, 0)
+  assert.deepEqual(plan.targetMessages, plan.sourceMessages)
+  const derived = Session.create(plan.header.id, plan.events, plan.header).deriveMessages()
+  assert.deepEqual(derived, plan.targetMessages)
+})
+
+test('a fork-repaired tool request re-mints the sequence inside its identity', () => {
+  const source = repairSource('forked', 'session-repair-fork')
+  const sourceResult = source.events.find((event) => String(event.type) === 'tool/result')
+  const plan = planOf(source, 'session-repair-fork-clone')
+  preflightPlan(plan)
+  const result = plan.events.find((event) => String(event.type) === 'tool/result')
+  // The host requires this identity to end in the row's own sequence, which the
+  // clone renumbers; everything the model sees stays byte-identical.
+  assert.equal(result.data.message.id, `forked-tool-result-call-repair-${result.seq}`)
+  assert.equal(result.data.message.content[0].text, FORKED_NOT_STARTED_TEXT)
+  assert.deepEqual(result.data.error, sourceResult.data.error)
+  assert.equal(plan.stats.toolRepairCount, 1)
+  const changed = plan.targetMessages.filter((message, index) => message.id !== plan.sourceMessages[index].id)
+  assert.equal(changed.length, 1)
+  assert.equal(changed[0].id, result.data.message.id)
+  assert.deepEqual(
+    changed.map((message) => ({ ...message, id: '#' })),
+    plan.sourceMessages.filter((message) => message.id === sourceResult.data.message.id)
+      .map((message) => ({ ...message, id: '#' })),
+  )
+  const derived = Session.create(plan.header.id, plan.events, plan.header).deriveMessages()
+  assert.deepEqual(derived, plan.targetMessages)
+})
+
+test('programmatic dispatch records travel with their root call', () => {
+  const source = dispatchSource()
+  const plan = planOf(source, 'session-ptc-clone')
+  preflightPlan(plan)
+  const types = plan.events.map((event) => String(event.type))
+  const call = types.indexOf('tool/call')
+  const result = types.indexOf('tool/result')
+  assert.deepEqual(types.slice(call, result + 1), [
+    'tool/call',
+    'tool/ptc-dispatch-start',
+    'tool/ptc-dispatch',
+    'tool/ptc-dispatch-start',
+    'tool/ptc-dispatch',
+    'tool/result',
+  ])
+  assert.equal(plan.stats.ptcDispatchCount, 4)
+  const copied = plan.events.filter((event) => String(event.type).startsWith('tool/ptc-dispatch'))
+  const recorded = source.events.filter((event) => String(event.type).startsWith('tool/ptc-dispatch'))
+  assert.deepEqual(copied.map((event) => event.data), recorded.map((event) => event.data))
+  assert.deepEqual(copied.map((event) => event.time), recorded.map((event) => event.time))
+  assert.deepEqual(plan.targetMessages, plan.sourceMessages)
+})
+
+test('a broken dispatch lifecycle is refused when its root call is copied', () => {
+  const source = dispatchSource('session-ptc-broken')
+  // The nested sub-call starts but never settles.
+  source.events = source.events
+    .filter((event) => !(String(event.type) === 'tool/ptc-dispatch' && event.data.subCallId === 'call-rc:ptc:1:ptc:1'))
+    .map((event, index) => ({ ...event, seq: SessionSeq(index) }))
+  assertCode(() => planOf(source, 'session-ptc-broken-clone'), 'UNSUPPORTED_PTC')
+})
+
+test('dispatch records of a call that is not on the surface stay behind', () => {
+  const source = dispatchSource('session-ptc-shadowed')
+  // What a checkpoint replacement leaves in the log: the visible call and its
+  // result are gone, the log-only sub-call records are not surface nodes. One of
+  // them is left unsettled on purpose: a record that is not copied cannot make
+  // the clone unreadable.
+  const dropped = new Set(['assistant/message', 'tool/call', 'tool/result'])
+  source.events = source.events
+    .filter((event) => !dropped.has(String(event.type)))
+    .filter((event) => !(String(event.type) === 'tool/ptc-dispatch' && event.data.subCallId === 'call-rc:ptc:1:ptc:1'))
+    .map((event, index) => ({ ...event, seq: SessionSeq(index) }))
+  const plan = planOf(source, 'session-ptc-shadowed-clone')
+  preflightPlan(plan)
+  assert.equal(plan.events.some((event) => String(event.type).startsWith('tool/ptc-dispatch')), false)
+  assert.equal(plan.stats.ptcDispatchCount, 0)
+})
+
 test('open step, open turn, and open compaction are refused', () => {
   const openStep = fixture()
   openStep.add('turn/start', { turn: 1 })
@@ -750,11 +1039,13 @@ test('a missing tool call, missing result, and mismatched pair are refused', () 
   assertCode(() => planOf(mismatch, 'session-mismatch-clone'), 'TOOL_CALL_MISMATCH')
 })
 
-test('subagent sessions, image offload, and missing historical tool definitions are refused', () => {
+test('subagent sessions, unfolded offload decisions, and missing historical tool definitions are refused', () => {
   const subagent = basicSource('session-subagent')
   subagent.header = { ...subagent.header, origin: 'subagent', delegationDepth: 1 }
   assertCode(() => planOf(subagent, 'session-subagent-clone'), 'SOURCE_SUBAGENT')
 
+  // Without the host's image-offload projection the surface cannot be folded at
+  // all, so the clone refuses instead of silently keeping the images visible.
   const offload = basicSource('session-offload')
   offload.events.push({
     type: 'image/offload',
@@ -762,7 +1053,7 @@ test('subagent sessions, image offload, and missing historical tool definitions 
     time: 1_700_000_400_000,
     data: { targets: [{ seq: SessionSeq(3), imageIndexes: [0] }] },
   })
-  assertCode(() => planOf(offload, 'session-offload-clone'), 'UNSUPPORTED_IMAGE_OFFLOAD')
+  assertCode(() => planOf(offload, 'session-offload-clone'), 'UNSUPPORTED_PROJECTION')
 
   const noToolDefinition = basicSource('session-tool-history')
   const headerEvent = noToolDefinition.events.find((event) => event.type === 'request/header')
@@ -976,6 +1267,48 @@ test('a tool-change clone round-trips through the real V4 JSONL backend', async 
     })
     assert.equal(again.reused, true)
     assert.equal(String(again.id), String(result.id))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatch and repair records survive the real V4 JSONL backend', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-logonly-'))
+  try {
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const cases = [
+      { source: dispatchSource('session-durable-ptc'), target: 'session-durable-ptc-clone' },
+      { source: repairSource('forked', 'session-durable-repair'), target: 'session-durable-repair-clone' },
+      { source: repairSource('interrupted', 'session-durable-interrupted'), target: 'session-durable-interrupted-clone' },
+    ]
+    for (const { source, target } of cases) {
+      const { registry, attached } = workspaceFor(source.id)
+      const plan = planOf(source, target)
+      const live = Session.create(source.header.id, source.events, source.header)
+      const result = await createSurfaceClone(
+        { persistence, workspaceRegistry: registry, projections: [] },
+        {
+          sourceId: source.id,
+          sourceHeader: source.header,
+          sourceEvents: source.events,
+          sourceMessages: live.deriveMessages(),
+          now: 1_700_000_800_000,
+        },
+      )
+      assert.equal(result.reused, false)
+      assert.ok(attached.includes(result.id))
+      const stored = await readBack(persistence, result.id)
+      // The stored representation must pass the same readers the host uses.
+      assert.doesNotThrow(() => restoreReleasedV4Artifact(
+        { header: stored.header, events: stored.events, inheritedEventCount: stored.inheritedEventCount },
+        KNOWN_SESSION_EVENT_TYPES,
+      ))
+      const restored = Session.create(stored.header.id, stored.events, stored.header, stored.inheritedEventCount)
+      assert.deepEqual(restored.deriveMessages(), plan.targetMessages)
+      const dispatched = stored.events.filter((event) => String(event.type).startsWith('tool/ptc-dispatch'))
+      assert.equal(dispatched.length, plan.stats.ptcDispatchCount)
+    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }
