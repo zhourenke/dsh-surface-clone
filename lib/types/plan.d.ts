@@ -78,8 +78,6 @@ export interface PlanInput {
     readonly sourceEvents: readonly SessionEvent[];
     /** Installed message projections used to derive the current surface. */
     readonly projections: readonly SessionMessageProjection[];
-    /** Deterministic target identity. */
-    readonly targetId: SessionIdType;
     /** Target creation timestamp. */
     readonly createdAt: number;
     /** Timestamp basis for the log-only title; defaults to `createdAt`. */

@@ -1,6 +1,8 @@
 /**
- * Source-session admission: settle the live cut, refuse unsupported history,
- * and derive the deterministic target identity.
+ * Source-session admission: settle the live cut and refuse unsupported history.
+ *
+ * The deterministic target identity is derived by the planner from the planned
+ * clone itself, not from this snapshot.
  *
  * @module @zhourenke/dsh-surface-clone/source
  */
@@ -103,14 +105,3 @@ export interface EffectiveState {
  * @returns the latest state events.
  */
 export declare function effectiveState(events: readonly SessionEvent[]): EffectiveState;
-/**
- * Derive the deterministic target id for one source cut.
- *
- * Re-running the command at the same cut reuses the same session id, so a
- * retry after a lost result cannot create a second stored session. A later cut
- * (the source log grew) produces a different id automatically.
- * @param sourceId - source session identity.
- * @param events - exact source log at the cut.
- * @returns the target identity.
- */
-export declare function cloneTargetId(sourceId: SessionIdType, events: readonly SessionEvent[]): SessionIdType;

@@ -19,7 +19,6 @@ import { SurfaceCloneError, errorText } from './errors.js'
 import { planSurfaceClone } from './plan.js'
 import type { ClonePlan, CloneStats } from './plan.js'
 import { preflightPlan, verifyStoredClone } from './preflight.js'
-import { cloneTargetId } from './source.js'
 import type { ToolHistorySnapshot } from './source.js'
 import { chooseCloneTitle, sourceTitleOf } from './title.js'
 
@@ -303,22 +302,18 @@ async function prepareClone(
   request: CloneRequest,
 ): Promise<PreparedClone> {
   request.signal?.throwIfAborted()
-  const targetId = cloneTargetId(request.sourceId, request.sourceEvents)
   // Times are derived from the source cut, not the wall clock: the same cut
   // must plan to the identical event prefix so a retry can be recognized as
   // the same clone instead of conflicting with it.
   const cutTime = request.sourceEvents[request.sourceEvents.length - 1]?.time ?? request.now ?? Date.now()
   const createdAt = request.now ?? Date.now()
-  const existing = await dependencies.persistence.stat(
-    targetId,
-    request.signal === undefined ? undefined : { signal: request.signal },
-  )
-  // A title is only chosen for a new target. Reuse must not recompute it from
-  // the now-larger title set, or a retry would plan a different title event
-  // than the stored target and fail its prefix check.
+  // The title is planned content, so it is chosen before planning; the target id
+  // is derived from the plan without it. Choosing one on a reuse attempt is
+  // harmless: the reuse check strips the trailing title, and a stored target
+  // keeps the title it was created with.
   let title: string | undefined
   const sourceTitle = sourceTitleOf(request.sourceEvents)
-  if (existing === undefined && sourceTitle !== undefined) {
+  if (sourceTitle !== undefined) {
     let taken: readonly string[] = []
     try {
       taken = (await dependencies.titleReader?.list(request.signal)) ?? []
@@ -332,7 +327,6 @@ async function prepareClone(
     sourceHeader: request.sourceHeader,
     sourceEvents: request.sourceEvents,
     projections: dependencies.projections,
-    targetId,
     createdAt,
     // Event times are always the cut time, never the wall clock and never a
     // caller override: identical cuts must produce identical events.
@@ -351,6 +345,13 @@ async function prepareClone(
   request.signal?.throwIfAborted()
 
   const workspace = await findWorkspace(dependencies, request.sourceId, plan.header.cwd as string)
+  // The target id is a hash of the plan, so existence can only be checked once
+  // the plan exists. A source log that grew without changing the plan keeps
+  // producing this same id and therefore reuses the stored clone.
+  const existing = await dependencies.persistence.stat(
+    plan.header.id,
+    request.signal === undefined ? undefined : { signal: request.signal },
+  )
   if (existing === undefined) return { plan, workspace }
   return { plan, workspace, stored: await readVerifiedClone(dependencies, plan, request.signal) }
 }

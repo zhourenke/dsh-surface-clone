@@ -7,10 +7,12 @@
  */
 
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
   KNOWN_SESSION_EVENT_TYPES,
+  SessionId,
   SessionSeq,
   deriveEventMessage,
   foldSurface,
@@ -110,8 +112,6 @@ export interface PlanInput {
   readonly sourceEvents: readonly SessionEvent[]
   /** Installed message projections used to derive the current surface. */
   readonly projections: readonly SessionMessageProjection[]
-  /** Deterministic target identity. */
-  readonly targetId: SessionIdType
   /** Target creation timestamp. */
   readonly createdAt: number
   /** Timestamp basis for the log-only title; defaults to `createdAt`. */
@@ -125,16 +125,62 @@ export interface PlanInput {
 /**
  * Empty system head used when the source surface has no system node.
  *
- * The identity is derived from the deterministic target id, not minted, so a
- * retry at the same source cut produces the identical event prefix.
+ * The identity is derived from the source, not from the target, so the planned
+ * events never depend on the target id: the id is a hash of those events. A
+ * message id only has to be unique inside its own session, and every clone is a
+ * separate session, so sharing this identity across cuts of one source is safe.
  */
-function emptySystemMessage(targetId: SessionIdType): SystemMessage {
+function emptySystemMessage(sourceId: SessionIdType): SystemMessage {
   return {
-    id: `msg-surface-clone-head-${String(targetId)}` as unknown as MessageId,
+    id: `msg-surface-clone-head-${String(sourceId)}` as unknown as MessageId,
     role: 'system',
     content: [],
     source: { kind: 'system-prompt' },
   }
+}
+
+/**
+ * Derive the target id from the clone's own content.
+ *
+ * Hashing the planned events rather than the source log's tail is what makes
+ * reuse survive the command that produced it: a `command/run`/`command/done`
+ * pair, a seed marker, or any other log-only record appended after the cut
+ * changes the source log without changing a single byte of the clone, and the
+ * same cut must keep yielding the same target. Anything the plan does carry is
+ * in the hash by construction, so a changed plan cannot silently reuse an older
+ * target.
+ * @param sourceId - source session identity, so identical content from two
+ * sources still yields distinct targets.
+ * @param cwd - working directory the target header will carry.
+ * @param preset - agent preset the target header will carry, when known.
+ * @param baseEvents - planned events without the log-only trailing title, which
+ * is chosen from the currently taken titles and must not move the identity.
+ * @returns the deterministic target identity.
+ */
+function targetIdOf(
+  sourceId: SessionIdType,
+  cwd: string,
+  preset: string | undefined,
+  baseEvents: readonly SessionEvent[],
+): SessionIdType {
+  const digest = createHash('sha256')
+    .update('dsh-surface-clone:v2\n')
+    .update(String(sourceId))
+    .update('\n')
+    .update(cwd)
+    .update('\n')
+    .update(preset ?? '')
+    .update('\n')
+    .update(JSON.stringify(baseEvents))
+    .digest()
+  // Shape the deterministic digest as a UUID v4 so the target id matches the
+  // native `session-<uuid>` convention. The bytes are not random: the same clone
+  // must keep producing the same id for retry reuse.
+  const bytes = Buffer.from(digest.subarray(0, 16))
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = bytes.toString('hex')
+  return SessionId(`session-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`)
 }
 
 /** Detach a JSON-safe value from the frozen source snapshot. */
@@ -408,15 +454,6 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     }
     return input.sourceHeader.agentPreset
   })()
-  const header: SessionHeader = {
-    version: 4,
-    id: input.targetId,
-    createdAt: input.createdAt,
-    cwd: input.sourceHeader.cwd as string,
-    isSeeded: false,
-    delegationDepth: 0,
-    ...(presetValue === undefined ? {} : { agentPreset: presetValue }),
-  }
 
   const events: SessionEvent[] = []
   const copied = new Set<number>()
@@ -554,7 +591,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   const headFromSource = first !== undefined && first.type === 'system/message'
   let head: { message: SystemMessage; sourceSeq?: SessionSeqType; time?: number; synthetic: boolean } | undefined
   if (first === undefined || first.type !== 'system/message') {
-    head = { message: emptySystemMessage(input.targetId), synthetic: true }
+    head = { message: emptySystemMessage(input.sourceId), synthetic: true }
   } else {
     const derived = messageAt(first)
     let message: SystemMessage = first.data.message
@@ -911,6 +948,20 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   // resumed session sees the same model configuration.
   emitRequestHeader()
   closeTurn()
+
+  // The identity is the clone itself, hashed before the optional title: the
+  // title is chosen from the currently taken ones, so it must not move the id
+  // of an otherwise identical clone.
+  const targetId = targetIdOf(input.sourceId, input.sourceHeader.cwd as string, presetValue, events)
+  const header: SessionHeader = {
+    version: 4,
+    id: targetId,
+    createdAt: input.createdAt,
+    cwd: input.sourceHeader.cwd as string,
+    isSeeded: false,
+    delegationDepth: 0,
+    ...(presetValue === undefined ? {} : { agentPreset: presetValue }),
+  }
 
   if (input.title !== undefined && input.title.trim().length > 0) {
     // The title is log-only and comes last, so it never changes the surface or

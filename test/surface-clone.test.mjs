@@ -20,7 +20,6 @@ import {
   apply,
   assertAttachments,
   attachExistingClone,
-  cloneTargetId,
   createSurfaceClone,
   inject,
   name,
@@ -126,13 +125,12 @@ function basicSource(id = 'session-source') {
   return { id: header.id, header, events: f.events, messages: session.deriveMessages() }
 }
 
-function planOf(source, target = 'session-target', title = undefined) {
+function planOf(source, title = undefined) {
   return planSurfaceClone({
     sourceId: source.id,
     sourceHeader: source.header,
     sourceEvents: source.events,
     projections: [],
-    targetId: SessionId(target),
     createdAt: 1_700_000_100_000,
     now: 1_700_000_100_000,
     ...(source.toolHistory === undefined ? {} : { sourceToolHistory: source.toolHistory }),
@@ -258,7 +256,7 @@ test('a source without a system node receives an empty protected head', () => {
     seq: SessionSeq(index),
   }))
   source.messages = Session.create(source.header.id, source.events, source.header).deriveMessages()
-  const plan = planOf(source, 'session-target-no-system')
+  const plan = planOf(source)
   preflightPlan(plan)
   assert.deepEqual(plan.sourceMessages, source.messages)
   const head = plan.events.find((event) => event.type === 'system/message')
@@ -316,7 +314,7 @@ test('a compaction checkpoint is preserved in surface position and shadowed hist
   const header = f.header('session-compacted')
   const session = Session.create(header.id, f.events, header)
   const source = { id: header.id, header, events: f.events, messages: session.deriveMessages() }
-  const plan = planOf(source, 'session-compacted-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
 
   assert.deepEqual(plan.sourceMessages, source.messages)
@@ -380,7 +378,7 @@ test('a head that comes from a later turn never opens an empty turn', () => {
   const header = f.header('session-late-head')
   const session = Session.create(header.id, f.events, header)
   const source = { id: header.id, header, events: f.events, messages: session.deriveMessages() }
-  const plan = planOf(source, 'session-late-head-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
 
   const first = plan.sourceSurface.nodes[0]
@@ -415,7 +413,7 @@ test('a head that comes from a later turn never opens an empty turn', () => {
 
 test('copied events keep the source timestamps so timing views stay real', () => {
   const source = basicSource('session-timings')
-  const plan = planOf(source, 'session-timings-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
 
   const sourceTimes = new Map(source.events.map((event) => [event.seq, event.time]))
@@ -453,7 +451,7 @@ test('copied events keep the source timestamps so timing views stay real', () =>
 
 test('a tool-declaration series is reproduced and the developer message keeps its binding', () => {
   const source = toolChangeSource()
-  const plan = planOf(source, 'session-tool-change-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
 
   assert.deepEqual(plan.sourceMessages, source.messages)
@@ -500,7 +498,7 @@ test('a removal-only developer message travels without a header binding', () => 
 
   const header = f.header('session-tool-removal')
   const source = capturedSource('session-tool-removal', header, f.events)
-  const plan = planOf(source, 'session-tool-removal-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
   assert.deepEqual(plan.sourceMessages, source.messages)
   const cloned = plan.events.find((event) => event.type === 'developer/message')
@@ -532,7 +530,6 @@ test('a tool-change source without its folded history is refused', () => {
         sourceHeader: header,
         sourceEvents: f.events,
         projections: [],
-        targetId: SessionId('session-no-history-clone'),
         createdAt: 1_700_000_100_000,
         now: 1_700_000_100_000,
       }),
@@ -593,7 +590,7 @@ test('a shadowed tool change outside the current declaration series is still pro
 
   const header = f.header('session-shadowed-series')
   const source = capturedSource('session-shadowed-series', header, f.events)
-  const plan = planOf(source, 'session-shadowed-series-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
   assert.deepEqual(plan.sourceMessages, source.messages)
   assert.equal(plan.stats.developerMessageCount, 0)
@@ -650,7 +647,7 @@ test('a shadowed tool change inside the live series is refused', () => {
 
   const header = f.header('session-shadowed-live')
   const source = capturedSource('session-shadowed-live', header, f.events)
-  const plan = planOf(source, 'session-shadowed-live-clone')
+  const plan = planOf(source)
   assertCode(() => preflightPlan(plan), 'UNSUPPORTED_TOOL_HISTORY')
 })
 
@@ -697,7 +694,7 @@ test('a tool-result replacement contributes its current visible content, not the
   const header = f.header('session-replaced')
   const session = Session.create(header.id, f.events, header)
   const source = { id: header.id, header, events: f.events, messages: session.deriveMessages() }
-  const plan = planOf(source, 'session-replaced-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
   assert.deepEqual(plan.sourceMessages, source.messages)
   const cloned = plan.events.find((event) => event.type === 'tool/result')
@@ -876,13 +873,12 @@ function dispatchSource(id = 'session-ptc') {
   return { id, header: f.header(id), events: f.events }
 }
 
-function planWith(source, projections, target = 'session-target') {
+function planWith(source, projections) {
   return planSurfaceClone({
     sourceId: source.id,
     sourceHeader: source.header,
     sourceEvents: source.events,
     projections,
-    targetId: SessionId(target),
     createdAt: 1_700_000_100_000,
     now: 1_700_000_100_000,
   })
@@ -890,7 +886,7 @@ function planWith(source, projections, target = 'session-target') {
 
 test('an offloaded image block is materialized into the cloned message', () => {
   const source = imageSource()
-  const plan = planWith(source, [OFFLOAD_PROJECTION], 'session-images-clone')
+  const plan = planWith(source, [OFFLOAD_PROJECTION])
   preflightPlan(plan)
   const user = plan.sourceMessages.find((message) => message.id === 'msg-user-images')
   assert.equal(user.content[1].offloaded, true)
@@ -908,7 +904,7 @@ test('an offloaded image block is materialized into the cloned message', () => {
 
 test('a crashed tool request is repaired from its recorded result', () => {
   const source = repairSource('interrupted', 'session-repair-crash')
-  const plan = planOf(source, 'session-repair-crash-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
   assert.equal(plan.events.some((event) => String(event.type) === 'tool/call'), false)
   const result = plan.events.find((event) => String(event.type) === 'tool/result')
@@ -924,7 +920,7 @@ test('a crashed tool request is repaired from its recorded result', () => {
 test('a fork-repaired tool request re-mints the sequence inside its identity', () => {
   const source = repairSource('forked', 'session-repair-fork')
   const sourceResult = source.events.find((event) => String(event.type) === 'tool/result')
-  const plan = planOf(source, 'session-repair-fork-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
   const result = plan.events.find((event) => String(event.type) === 'tool/result')
   // The host requires this identity to end in the row's own sequence, which the
@@ -947,7 +943,7 @@ test('a fork-repaired tool request re-mints the sequence inside its identity', (
 
 test('programmatic dispatch records travel with their root call', () => {
   const source = dispatchSource()
-  const plan = planOf(source, 'session-ptc-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
   const types = plan.events.map((event) => String(event.type))
   const call = types.indexOf('tool/call')
@@ -974,7 +970,7 @@ test('a broken dispatch lifecycle is refused when its root call is copied', () =
   source.events = source.events
     .filter((event) => !(String(event.type) === 'tool/ptc-dispatch' && event.data.subCallId === 'call-rc:ptc:1:ptc:1'))
     .map((event, index) => ({ ...event, seq: SessionSeq(index) }))
-  assertCode(() => planOf(source, 'session-ptc-broken-clone'), 'UNSUPPORTED_PTC')
+  assertCode(() => planOf(source), 'UNSUPPORTED_PTC')
 })
 
 test('dispatch records of a call that is not on the surface stay behind', () => {
@@ -988,7 +984,7 @@ test('dispatch records of a call that is not on the surface stay behind', () => 
     .filter((event) => !dropped.has(String(event.type)))
     .filter((event) => !(String(event.type) === 'tool/ptc-dispatch' && event.data.subCallId === 'call-rc:ptc:1:ptc:1'))
     .map((event, index) => ({ ...event, seq: SessionSeq(index) }))
-  const plan = planOf(source, 'session-ptc-shadowed-clone')
+  const plan = planOf(source)
   preflightPlan(plan)
   assert.equal(plan.events.some((event) => String(event.type).startsWith('tool/ptc-dispatch')), false)
   assert.equal(plan.stats.ptcDispatchCount, 0)
@@ -1024,25 +1020,25 @@ test('a missing tool call, missing result, and mismatched pair are refused', () 
     ...event,
     seq: SessionSeq(index),
   }))
-  assertCode(() => planOf(missingCall, 'session-missing-call-clone'), 'TOOL_CALL_MISSING')
+  assertCode(() => planOf(missingCall), 'TOOL_CALL_MISSING')
 
   const missingResult = basicSource('session-missing-result')
   missingResult.events = missingResult.events.filter((event) => event.type !== 'tool/result').map((event, index) => ({
     ...event,
     seq: SessionSeq(index),
   }))
-  assertCode(() => planOf(missingResult, 'session-missing-result-clone'), 'TOOL_CALL_UNRESOLVED')
+  assertCode(() => planOf(missingResult), 'TOOL_CALL_UNRESOLVED')
 
   const mismatch = basicSource('session-mismatch')
   const call = mismatch.events.find((event) => event.type === 'tool/call')
   call.data = { ...call.data, arguments: '{"path":"different.txt"}' }
-  assertCode(() => planOf(mismatch, 'session-mismatch-clone'), 'TOOL_CALL_MISMATCH')
+  assertCode(() => planOf(mismatch), 'TOOL_CALL_MISMATCH')
 })
 
 test('subagent sessions, unfolded offload decisions, and missing historical tool definitions are refused', () => {
   const subagent = basicSource('session-subagent')
   subagent.header = { ...subagent.header, origin: 'subagent', delegationDepth: 1 }
-  assertCode(() => planOf(subagent, 'session-subagent-clone'), 'SOURCE_SUBAGENT')
+  assertCode(() => planOf(subagent), 'SOURCE_SUBAGENT')
 
   // Without the host's image-offload projection the surface cannot be folded at
   // all, so the clone refuses instead of silently keeping the images visible.
@@ -1053,7 +1049,7 @@ test('subagent sessions, unfolded offload decisions, and missing historical tool
     time: 1_700_000_400_000,
     data: { targets: [{ seq: SessionSeq(3), imageIndexes: [0] }] },
   })
-  assertCode(() => planOf(offload, 'session-offload-clone'), 'UNSUPPORTED_PROJECTION')
+  assertCode(() => planOf(offload), 'UNSUPPORTED_PROJECTION')
 
   const noToolDefinition = basicSource('session-tool-history')
   const headerEvent = noToolDefinition.events.find((event) => event.type === 'request/header')
@@ -1064,7 +1060,7 @@ test('subagent sessions, unfolded offload decisions, and missing historical tool
       tools: [{ name: 'other', description: 'other', parameters: { type: 'object', properties: {} } }],
     },
   }
-  assertCode(() => planOf(noToolDefinition, 'session-tool-history-clone'), 'UNSUPPORTED_TOOL_HISTORY')
+  assertCode(() => planOf(noToolDefinition), 'UNSUPPORTED_TOOL_HISTORY')
 })
 
 test('visible attachments are checked before writing', async () => {
@@ -1234,6 +1230,57 @@ test('writes a real V4 JSONL artifact, cold-reads it, and reuses it on retry', a
   }
 })
 
+test('a command record in the source log does not turn the next run into a new clone', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-command-record-'))
+  try {
+    const source = basicSource('session-command-record')
+    const ctx = await openStore(root)
+    const persistence = ctx.sessionPersistence
+    const { registry } = workspaceFor(source.id)
+    const dependencies = { persistence, workspaceRegistry: registry, projections: [] }
+    const first = await createSurfaceClone(dependencies, {
+      sourceId: source.id,
+      sourceHeader: source.header,
+      sourceEvents: source.events,
+      sourceMessages: source.messages,
+      now: 1_700_000_900_000,
+    })
+    assert.equal(first.reused, false)
+
+    // The host records the invocation and its result in the source log, so the
+    // next run sees a longer log at the same cut. That must reuse the stored
+    // clone instead of minting a second one with a fresh title.
+    const tail = source.events.at(-1).time
+    const recorded = capturedSource(source.id, source.header, [
+      ...source.events,
+      {
+        type: 'command/run',
+        seq: SessionSeq(source.events.length),
+        time: tail + 1000,
+        data: { commandId: 'cmd-1', name: 'surface-clone', args: ' ', source: { kind: 'user' } },
+      },
+      {
+        type: 'command/done',
+        seq: SessionSeq(source.events.length + 1),
+        time: tail + 2000,
+        data: { commandId: 'cmd-1', kind: 'success', text: `Created ${String(first.id)}` },
+      },
+    ])
+    const second = await createSurfaceClone(dependencies, {
+      sourceId: recorded.id,
+      sourceHeader: recorded.header,
+      sourceEvents: recorded.events,
+      sourceMessages: recorded.messages,
+      now: 1_700_000_900_000,
+    })
+    assert.equal(second.reused, true)
+    assert.equal(String(second.id), String(first.id))
+    assert.equal((await persistence.list()).length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('a tool-change clone round-trips through the real V4 JSONL backend', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-surface-clone-tools-'))
   try {
@@ -1278,13 +1325,13 @@ test('dispatch and repair records survive the real V4 JSONL backend', async () =
     const ctx = await openStore(root)
     const persistence = ctx.sessionPersistence
     const cases = [
-      { source: dispatchSource('session-durable-ptc'), target: 'session-durable-ptc-clone' },
-      { source: repairSource('forked', 'session-durable-repair'), target: 'session-durable-repair-clone' },
-      { source: repairSource('interrupted', 'session-durable-interrupted'), target: 'session-durable-interrupted-clone' },
+      dispatchSource('session-durable-ptc'),
+      repairSource('forked', 'session-durable-repair'),
+      repairSource('interrupted', 'session-durable-interrupted'),
     ]
-    for (const { source, target } of cases) {
+    for (const source of cases) {
       const { registry, attached } = workspaceFor(source.id)
-      const plan = planOf(source, target)
+      const plan = planOf(source)
       const live = Session.create(source.header.id, source.events, source.header)
       const result = await createSurfaceClone(
         { persistence, workspaceRegistry: registry, projections: [] },
@@ -1374,7 +1421,7 @@ test('an existing target with a different prefix is a conflict, not a silent ove
     const persistence = ctx.sessionPersistence
     const { registry } = workspaceFor(source.id)
     const now = 1_700_000_700_000
-    const targetId = (await import('../lib/index.js')).cloneTargetId(source.id, source.events)
+    const targetId = planOf(source).header.id
     const header = {
       version: 4,
       id: targetId,
@@ -1516,7 +1563,7 @@ test('the command previews, creates, reuses, attaches, and refuses a busy source
     assert.equal(body(reused.text), body(created.text))
     assert.equal((await persistence.list()).length, before + 1)
 
-    const targetId = (await import('../lib/index.js')).cloneTargetId(source.id, source.events)
+    const targetId = /^Target: (session-[0-9a-f-]{36})$/m.exec(created.text)[1]
     const attach = await registered[0].handler(invocation(`attach ${String(targetId)}`))
     assert.equal(attach.kind, 'success')
     assert.match(attach.text, /^Attached the stored session below to its workspace\./)
@@ -1661,9 +1708,8 @@ test('the published row is the cache block, filtered to the summary keys', async
     assert.equal(created.kind, 'success')
     assert.equal(coldReads.length, 1)
     assert.equal(coldReads[0].inheritedEventCount, 0)
-    assert.equal(String(coldReads[0].header.id), String(cloneTargetId(source.id, source.events)))
-
-    const targetId = String(cloneTargetId(source.id, source.events))
+    const targetId = /^Target: (session-[0-9a-f-]{36})$/m.exec(created.text)[1]
+    assert.equal(String(coldReads[0].header.id), targetId)
     const stored = await readBack(persistence, targetId)
     assert.equal(coldReads[0].events.length, stored.events.length)
     assert.deepEqual(published[0].projections, {
@@ -1775,7 +1821,7 @@ test('a failing projection cache still publishes log-derived cells', async () =>
 test('a planned title is a log-only trailing event and survives preflight', () => {
   const source = basicSource('session-titled')
   const title = '原始会话标题 (1)'
-  const plan = planOf(source, 'session-titled-clone', title)
+  const plan = planOf(source, title)
   preflightPlan(plan)
 
   assert.equal(plan.title, title)
@@ -1809,24 +1855,53 @@ test('fork titles increment while preserving parenthesis style', async () => {
 
 test('planning is deterministic for one cut and changes with the cut', () => {
   const source = basicSource('session-deterministic')
-  const first = planOf(source, 'session-deterministic-a')
-  const second = planOf(source, 'session-deterministic-b')
-  assert.notEqual(String(first.header.id), String(second.header.id))
+  const first = planOf(source)
+  const second = planOf(source)
+  assert.equal(String(first.header.id), String(second.header.id))
   assert.deepEqual(
     first.events.map((event) => ({ type: event.type, data: event.data })),
     second.events.map((event) => ({ type: event.type, data: event.data })),
   )
   assert.deepEqual(foldSurface(first.events, []).nodes.length, foldSurface(second.events, []).nodes.length)
+
+  // One turn less is a different cut, so it must not share the identity.
+  const secondTurnStart = source.events.findIndex(
+    (event) => event.type === 'turn/start' && event.data.turn === 2,
+  )
+  const earlier = capturedSource(source.id, source.header, source.events.slice(0, secondTurnStart))
+  assert.notEqual(String(planOf(earlier).header.id), String(first.header.id))
 })
 
-test('target ids use the native session UUID shape and stay deterministic per cut', () => {
+test('the target id is a hash of the clone, not of the source log tail', () => {
   const source = basicSource('session-id-shape')
-  const id = String(cloneTargetId(source.id, source.events))
+  const first = planOf(source)
+  const id = String(first.header.id)
   assert.match(id, /^session-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u)
-  assert.equal(String(cloneTargetId(source.id, source.events)), id)
-  const shorter = String(cloneTargetId(source.id, source.events.slice(0, -1)))
-  assert.match(shorter, /^session-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u)
-  assert.notEqual(shorter, id)
+  assert.equal(String(planOf(source).header.id), id)
+
+  // The host records every command it runs in the source log. Such a record
+  // changes the log without changing anything the clone carries, so it must not
+  // move the target id: that is exactly how a second invocation at the same cut
+  // used to mint a second clone.
+  const tail = source.events.at(-1).time
+  const recorded = capturedSource(source.id, source.header, [
+    ...source.events,
+    {
+      type: 'command/run',
+      seq: SessionSeq(source.events.length),
+      time: tail + 1000,
+      data: { commandId: 'cmd-1', name: 'surface-clone', args: ' ', source: { kind: 'user' } },
+    },
+    {
+      type: 'command/done',
+      seq: SessionSeq(source.events.length + 1),
+      time: tail + 2000,
+      data: { commandId: 'cmd-1', kind: 'success', text: `Created ${id}` },
+    },
+  ])
+  const afterRecord = planOf(recorded)
+  assert.equal(String(afterRecord.header.id), id)
+  assert.deepEqual(afterRecord.events, first.events)
 })
 
 test('the clone keeps one source turn across mid-turn user messages', () => {
@@ -1855,7 +1930,7 @@ test('the clone keeps one source turn across mid-turn user messages', () => {
     events: f.events,
     messages: Session.create(header.id, f.events, header).deriveMessages(),
   }
-  const plan = planOf(source, 'session-turn-grouping-target')
+  const plan = planOf(source)
   preflightPlan(plan)
 
   assert.equal(plan.events.filter((event) => event.type === 'turn/start').length, 1)

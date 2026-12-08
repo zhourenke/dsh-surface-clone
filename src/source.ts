@@ -1,12 +1,12 @@
 /**
- * Source-session admission: settle the live cut, refuse unsupported history,
- * and derive the deterministic target identity.
+ * Source-session admission: settle the live cut and refuse unsupported history.
+ *
+ * The deterministic target identity is derived by the planner from the planned
+ * clone itself, not from this snapshot.
  *
  * @module @zhourenke/dsh-surface-clone/source
  */
 
-import { createHash } from 'node:crypto'
-import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import { SurfaceCloneError } from './errors.js'
@@ -208,29 +208,4 @@ export function effectiveState(events: readonly SessionEvent[]): EffectiveState 
     workingDirectory: latestMatching(events, 'working-directory/change'),
     requestHeader: latestMatching(events, 'request/header'),
   }
-}
-
-/**
- * Derive the deterministic target id for one source cut.
- *
- * Re-running the command at the same cut reuses the same session id, so a
- * retry after a lost result cannot create a second stored session. A later cut
- * (the source log grew) produces a different id automatically.
- * @param sourceId - source session identity.
- * @param events - exact source log at the cut.
- * @returns the target identity.
- */
-export function cloneTargetId(sourceId: SessionIdType, events: readonly SessionEvent[]): SessionIdType {
-  const last = events[events.length - 1]
-  const fingerprint = `dsh-surface-clone:v1:${String(sourceId)}:${events.length}:${last?.time ?? 0}`
-  const digest = createHash('sha256').update(fingerprint).digest()
-  // Shape the deterministic digest as a UUID v4 so the target id matches the
-  // native `session-<uuid>` convention. The bytes are not random: the same cut
-  // must keep producing the same id for retry reuse.
-  const bytes = Buffer.from(digest.subarray(0, 16))
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80
-  const hex = bytes.toString('hex')
-  const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
-  return SessionId(`session-${uuid}`)
 }

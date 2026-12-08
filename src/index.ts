@@ -54,7 +54,7 @@ export type {
 export { planSurfaceClone } from './plan.js'
 export type { ClonePlan, CloneStats, PlanInput } from './plan.js'
 export { preflightPlan, verifyStoredClone } from './preflight.js'
-export { cloneTargetId, snapshotLiveSource } from './source.js'
+export { snapshotLiveSource } from './source.js'
 export type { ToolHistorySnapshot } from './source.js'
 
 /** Plugin identity used by the bundle patch. */
