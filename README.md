@@ -1,3 +1,5 @@
+[English](README.en.md) | **中文**
+
 # @zhourenke/dsh-surface-clone
 
 **用 `/surface-clone` 把当前会话里模型还能读到的上下文带到一个独立的新会话，克隆过程无需调用模型。**
