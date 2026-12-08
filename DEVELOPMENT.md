@@ -14,7 +14,7 @@
 | 文件 | 职责 |
 |---|---|
 | `src/index.ts` | 插件入口、`/surface-clone` 命令、`preview/apply/attach` 解析、`apply()` 注册 |
-| `src/source.ts` | 活的切点快照（含 `toolHistory()`）、settled 检查、unsupported 事件检查、有效状态提取、确定性目标 id |
+| `src/source.ts` | 活的切点快照（含 `toolHistory()`）、settled 检查、顶层会话准入、有效状态提取、确定性目标 id |
 | `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息、工具配对与工具声明系列 |
 | `src/preflight.ts` | 写盘前双重宿主校验（含 `toolHistory()`/`requestHeader()` 等价）+ 写后冷读复验 |
 | `src/clone.ts` | 持久化编排、幂等复用、工作区挂接、挂接失败重试 |
@@ -44,6 +44,8 @@ turn/end {kind:'completed'}
 [session/title]           log-only, 源标题 + fork 序号，source: user
 ```
 
+`tool/call` 与它的 `tool/result` 之间会按源顺序插入该根调用的 PTC 记录；被广播却没有开始记录的调用没有 `tool/call`，修复结果直接跟在 assistant 消息之后。
+
 含 `developer/message` 的源改用“声明系列”形状：从源日志最后一个声明系列 reset 点（`reason: 'series'` 或 `startsSeries`）起的每个 `request/header` 都以 log-only 复制，可见的 `developer/message` 按 surface 位置重发射，并把 `headerSeq` 重映射到复制出的 header。第一个复制出的 header 的 `reason` 改写为 `initial`，因为目标是一段新对话。header 与 developer message 之间的相对顺序按源日志位置锚定，而不是按 surface 位置：replacement 之后的 surface 节点 seq 不单调，但折叠工具历史只关心这两类事件之间的先后。
 
 规划器按 surface 节点顺序遍历，规则：
@@ -64,7 +66,10 @@ turn/end {kind:'completed'}
 - `tool/call` 不直接进入 provider 消息，但它是 V4 日志配对、UI 卡片和恢复依赖，因此必须与 assistant block 一致。
 - `tool/result` 使用**当前投影后的 message**，而不是原始事件内容：tool-result replacement（如 pruner）只迁移当前可见内容，被遮蔽的旧正文不会复活。
 - 大结果按 content 原样复制；测试用中文/多字节文本做 UTF-8 字节比较。
-- `TOOL_NOT_STARTED` 修复结果被拒绝：它需要一个精确的历史修复语义，首版不伪造。
+- 只被广播、没有记录过 `tool/call` 的调用，靠源日志里的 `TOOL_NOT_STARTED` 修复结果成立。规划器预扫这类结果（`ToolNotStartedError` + `TOOL_NOT_STARTED` + `message.isError` + 无 `sourceEventSeqs` + 身份前缀），把它当作 pending 的“未开始”分支：不发 `tool/call`，结果原样复制。V4 只接受 `forked-tool-result-<callId>-<seq>` 与 `interrupted-tool-result-<callId>-<n>` 两种身份，所以前缀不合法时拒绝 `UNSUPPORTED_TOOL_REPAIR`，绝不另造身份。
+- fork 形态的修复身份嵌的是**结果自己的事件序号**（`assertV4ForkResult` 要求它等于行 seq），克隆重编号后必须重铸这段序号；其余字段与 `error` 原样复制。这是克隆唯一会改写消息身份的地方，因此 `ClonePlan.targetMessages` 是按 surface 顺序对齐 `sourceMessages` 后的期望列表，预检与回读都用它比对，`sourceMessages` 仍保持与源逐项相等。
+- 图片卸载不重放决策事件：`image/offload` 是消息投影，`foldSurface` 折叠后的消息已经带 `offloaded: true`，复制这条投影消息就是物化。宿主没有注册该投影时折叠本身就会失败（`UNSUPPORTED_PROJECTION`），不会出现“源已卸载、目标又发图片”的分叉。
+- PTC 子调用记录按 `rootCallId` 归组，在根调用的 `tool/call` 之后、`tool/result` 之前按源顺序与源时间发射；这样嵌套的 `parentCallId` 链在 V4 关系校验里天然成立。生命周期只对真正复制的那一组证明：start 重复、settle 无 start、start 永不 settle 时拒绝（`UNSUPPORTED_PTC`）；根调用不在当前 surface 时，整组记录连同校验一起略过，因为崩溃恢复留下的未闭合子调用不应让一份无关的克隆失败。
 
 ## 5. 有效状态与工具定义
 
@@ -134,9 +139,10 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - 标准 compaction replacement：检查点位置、shadowed 历史不进入目标
 - 较晚 turn 的 system 头：与第一个内容 step 合流，不留下只有 system 的轮次
 - tool-result replacement：当前可见内容而非旧版本
-- 危险边界：开放 step、开放 turn、开放 compaction、缺 call、缺 result、call 参数不匹配、子代理、image offload、历史工具定义缺失、附件缺失、busy/inbox 非空
+- 危险边界：开放 step、开放 turn、开放 compaction、缺 call、缺 result、call 参数不匹配、子代理、缺少消息投影的决策事件、不完整的 PTC 记录、非修复形态的无 call 结果、历史工具定义缺失、附件缺失、busy/inbox 非空
+- 日志状态跟随可见节点：`image/offload` 物化为 `offloaded: true` 块且目标不再含决策事件、PTC 记录按根调用顺序与时间复制、根调用被遮蔽时记录既不复制也不校验、两种 `TOOL_NOT_STARTED` 修复（原样复制 / fork 身份重铸序号）都能通过 V4 关系校验
 - 工具增删：声明系列 header 复制与 `headerSeq` 重映射、`toolHistory()` 深等、只删除型消息不带 `headerSeq`、缺折叠历史拒绝、被遮蔽且已 reset 的旧系列仍可证、当前系列被遮蔽拒绝
-- 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突
+- 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突、PTC 与两种修复结果的落盘回读
 - 列表行：缓存冷块按 summary 键过滤后原样发布、缺失 title 不发布、发布抛错不影响克隆、缓存抛错降级为日志可证的单元格
 - 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
 - 命令路径：preview 不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
@@ -157,6 +163,7 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 | 普通多轮（当前增长到 499 事件） | 499 | 147 | 75 / 75（649,208 字节） | 标题事件加入后 V4 preflight 通过、消息深等、目标 305 事件 / 4 turns / 36 steps |
 | 含标准 compaction | 534 | 78 | 36 / 36（37,724 字节） | 1 个 checkpoint 保留、消息深等、V4 preflight 通过、真实 JSONL 写盘 + 冷读消息深等 |
 | 含动态工具增删的长会话 | 6,054 | 340 | — | 通过：1 个可见 developer message、33 个工具、`toolHistory()` 深等、V4 preflight 通过 |
+| 含图片卸载决策的会话（本机多份，含 seeded fork） | 万级 | 数十至数百 | — | 用宿主真实的 `image/offload` 投影折叠：计划、V4 preflight、`targetMessages` 与回读消息深等均通过；这些日志里被卸载的节点都已被后续压缩遮蔽，可见层没有 `offloaded` 块（物化路径由合成用例覆盖） |
 
 真实日志测试脚本不进入仓库（依赖本机 session 路径）；可重复的合成用例在 `test/surface-clone.test.mjs`。
 
@@ -188,4 +195,3 @@ node -e "…evaluatePluginCompatibility…"
 - **Web 操作入口**：把 `createSurfaceClone` / `attachExistingClone` 包进有会话访问校验的 Host 操作，前端只提交源 id、预览时的会话游标与操作 id；操作 id 可按源 cut 去重（当前目标 id 已按 cut 确定性生成）。
 - **更多 log-only 状态**：todo、goal、plan、子代理目录。复制前要逐个确认其事件不引用旧 seq，且目标投影不会因此矛盾。
 - **当前系列内被遮蔽的工具增删**：需要一种不进入 surface 的 log-only 表示来携带 update，或者证明源的下一次请求也会走同样的 fallback。当前一律拒绝。
-- **image/offload**：需要把当前投影后的 `offloaded: true` 块物化进目标消息，或重新放回 offload 决策并重映射 `targets[].seq`；两条路都要额外验收。
