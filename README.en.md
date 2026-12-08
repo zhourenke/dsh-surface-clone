@@ -30,7 +30,7 @@ When you're ready, send this command on its own in the same session.
 /surface-clone
 ```
 
-`/surface-clone apply` does the same thing. When you see `Created`, open the new session in the workspace named in the result and continue chatting there. If the new session doesn't appear in the list right away, refresh the page and look for the title or ID shown in the result. Running the command again on an unchanged source session reuses the existing clone.
+`/surface-clone apply` does the same thing. When you see `Created`, open the new session in the workspace named in the result and continue chatting there. If the new session doesn't appear in the list right away, refresh the page and look for the title or ID shown in the result. As long as what would be carried over hasn't changed, running the command again reuses the existing clone instead of creating another one; the record the command itself leaves in the source session doesn't count as a change.
 
 ## What carries over
 

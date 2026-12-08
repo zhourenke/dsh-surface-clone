@@ -16,8 +16,8 @@
 | 文件 | 职责 |
 |---|---|
 | `src/index.ts` | 插件入口、`/surface-clone` 命令、`preview/apply/attach` 解析、`apply()` 注册 |
-| `src/source.ts` | 活的切点快照（含 `toolHistory()`）、settled 检查、顶层会话准入、有效状态提取、确定性目标 id |
-| `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息、工具配对与工具声明系列 |
+| `src/source.ts` | 活的切点快照（含 `toolHistory()`）、settled 检查、顶层会话准入、有效状态提取 |
+| `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息、工具配对与工具声明系列；目标 id 由计划事件算出 |
 | `src/preflight.ts` | 写盘前双重宿主校验（含 `toolHistory()`/`requestHeader()` 等价）+ 写后冷读复验 |
 | `src/clone.ts` | 准备路径（`prepareClone`）、预览（`previewSurfaceClone`）、持久化编排、幂等复用、工作区挂接、挂接失败重试 |
 | `src/title.ts` | 源 durable 标题读取、fork 序号递增、避开已占用标题 |
@@ -86,20 +86,24 @@ turn/end {kind:'completed'}
 
 ## 6. 幂等与重试
 
-目标 id 是确定性的：
+目标 id 是克隆内容本身的指纹：
 
 ```text
-sha256("dsh-surface-clone:v1:<sourceId>:<eventCount>:<lastEventTime>")[0..16]
+sha256("dsh-surface-clone:v2\n" + sourceId + "\n" + cwd + "\n" + preset + "\n" + JSON(计划事件，不含标题))[0..16]
 → set UUID v4 version/variant bits
 → "session-<8-4-4-4-12 hex>"
 ```
 
-- 目标 id 采用原生 `session-<uuid>` 形状；字节来自 cut 指纹而不是随机源，因此仍是确定性的，同一 cut 会复用同一目标。
-- 事件时间以源切点的最后一个事件为基准，同一切点可重建相同的事件前缀。新会话 header 的创建时间取墙钟，供 Web 默认按最近更新排序。
-- 已存在目标时，按**不含标题事件**的 surface 前缀逐事件 `isDeepStrictEqual` 复验；通过则复用并确保挂接，不写第二份会话。标题只在新建目标时选择，避免重试时因标题集合变化而把同一目标判成冲突。
+- **指纹取自将要写入的内容，不是源日志的尾部。** 命令本身会往源会话写 `command/run` 与 `command/done`，所以「源日志变长」不等于「这次要克隆的东西变了」。按 `<事件数>:<最后事件时间>` 取指纹时，每执行一次命令就把切点推进两条记录：同一个表面每次都会得到新 id，复用因此在真实宿主里从不发生，用户会看到同一份对话生成 `(1)`、`(2)` 两份克隆。改按计划事件取指纹后，源日志多出多少条不被克隆的记录都不影响 id；而任何**会被克隆**的变化都必然改变计划，因此必然改变 id，不会出现「内容变了却复用到旧目标」。
+- 目标 id 采用原生 `session-<uuid>` 形状；字节来自内容指纹而不是随机源，因此仍是确定性的。
+- 标题不进指纹：它取决于当时已占用的标题集合，若计入指纹，重试会因为标题集合变化而被判成另一份克隆。指纹在标题事件写入之前算出。
+- 事件时间沿用源事件时间，因此同一切点可重建相同的事件前缀。新会话 header 的创建时间取墙钟，供 Web 默认按最近更新排序。
+- 已存在目标时，按**不含标题事件**的 surface 前缀逐事件 `isDeepStrictEqual` 复验；通过则复用并确保挂接，不写第二份会话。标题在每次尝试时都按当前集合选，但复用只取已存日志里的那个，所以重试不会因为标题集合变化而判成冲突。
 - 目标已被继续对话时，前缀仍然相等；复验通过，后续事件保留。
 - 挂接失败不会回滚已落盘目标；错误信息带目标 id，`/surface-clone attach <id>` 只重试挂接。
 - 只有前缀不一致才报 `TARGET_CONFLICT`，绝不覆盖。
+
+指纹换算法意味着**旧算法写下的目标不再被识别**：升级后第一次执行会在同一表面新建一份，此后恢复正常复用。这是刻意的取舍——保留旧 id 只能靠扫描所有会话去猜哪一份是同一份克隆，而那份猜测无法证明。
 
 ## 7. 落盘与冷读
 
@@ -145,6 +149,7 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - 日志状态跟随可见节点：`image/offload` 物化为 `offloaded: true` 块且目标不再含决策事件、PTC 记录按根调用顺序与时间复制、根调用被遮蔽时记录既不复制也不校验、两种 `TOOL_NOT_STARTED` 修复（原样复制 / fork 身份重铸序号）都能通过 V4 关系校验
 - 工具增删：声明系列 header 复制与 `headerSeq` 重映射、`toolHistory()` 深等、只删除型消息不带 `headerSeq`、缺折叠历史拒绝、被遮蔽且已 reset 的旧系列仍可证、当前系列被遮蔽拒绝
 - 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突、PTC 与两种修复结果的落盘回读
+- 幂等指纹：同一表面上追加 `command/run`/`command/done` 后仍得到同一 id 与逐事件相同的计划，并且真实落盘时复用而不是新建；少一个 turn 的表面得到不同 id
 - 列表行：缓存冷块按 summary 键过滤后原样发布、缺失 title 不发布、发布抛错不影响克隆、缓存抛错降级为日志可证的单元格
 - 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
 - 命令路径：preview 不写盘、preview 与 apply 的报告体逐字相同（新建与复用两种预览都是）、preview 预告会复用仍不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息

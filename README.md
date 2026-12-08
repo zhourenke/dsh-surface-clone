@@ -30,7 +30,7 @@ dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 /surface-clone
 ```
 
-`/surface-clone apply` 的作用相同。看到 `Created` 后，在命令结果所列的工作区打开新会话，就可以接着聊。若会话列表未即时出现新条目，刷新页面后按结果中的标题或 ID 查找。源会话没有变化时再次执行，会复用已有克隆。
+`/surface-clone apply` 的作用相同。看到 `Created` 后，在命令结果所列的工作区打开新会话，就可以接着聊。若会话列表未即时出现新条目，刷新页面后按结果中的标题或 ID 查找。只要这次要带过去的内容没有变化，再次执行会复用已有克隆而不是新建；命令自己在源会话里留下的执行记录不算变化。
 
 ## 哪些内容会带过去
 
