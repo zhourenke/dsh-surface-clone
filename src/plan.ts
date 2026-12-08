@@ -100,7 +100,7 @@ export interface PlanInput {
   readonly targetId: SessionIdType
   /** Target creation timestamp. */
   readonly createdAt: number
-  /** Timestamp basis for synthesized events; defaults to `createdAt`. */
+  /** Timestamp basis for the log-only title; defaults to `createdAt`. */
   readonly now?: number
   /** Durable title to append, usually the source title plus a fork sequence. */
   readonly title?: string
@@ -194,6 +194,10 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   // step boundaries aligned with the source instead of opening a new turn at
   // every mid-turn user message.
   const sourcePositions = new Map<number, { turn: number; step: number }>()
+  // The source's own step boundaries carry the real wall times: a clone step
+  // that reuses them keeps the model time (step start → assistant message) and
+  // the turn duration truthful.
+  const sourceStepStarts = new Map<string, number>()
   let positionTurn = 0
   let positionStep = 0
   for (const event of input.sourceEvents) {
@@ -202,6 +206,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
       positionStep = 0
     } else if (event.type === 'step/start') {
       positionStep = event.data.step
+      sourceStepStarts.set(`${event.data.turn}:${event.data.step}`, event.time)
     }
     if (isSurfaceEvent(event)) {
       sourcePositions.set(event.seq, { turn: positionTurn, step: positionStep })
@@ -241,16 +246,26 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   const events: SessionEvent[] = []
   const copied = new Set<number>()
   let seq = 0
-  const baseTime = input.now ?? input.createdAt
+  // Event times are the source's. The clone's history IS the source's history,
+  // so every timing-derived view (turn duration, model time, tool time, TTFT,
+  // decode speed) keeps its real value instead of measuring a synthetic
+  // one-millisecond-per-event write. Skeleton events take the time of the node
+  // they enclose. A positional replacement can place a later event before an
+  // older one, exactly as the source's own surface does, so the timeline is not
+  // otherwise reordered or clamped.
+  let lastTime = 0
   const push = <T extends SessionEventType>(
     type: T,
     data: SessionEventMap[T],
     extra?: { surfaceOp?: SurfaceOp; sourceEventSeqs?: SessionSeqType[] },
+    time?: number,
   ): SessionEvent => {
+    const at = time ?? lastTime
+    lastTime = at
     const event = {
       type,
       seq: SessionSeq(seq),
-      time: baseTime + seq,
+      time: at,
       data,
       ...(extra === undefined ? {} : extra),
     } as SessionEvent
@@ -261,10 +276,10 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   const pushSurface = <T extends SurfaceEventType>(
     type: T,
     data: SessionEventMap[T],
-    sourceEventSeqs?: SessionSeqType[],
-  ): SessionEvent =>
-    push(type, data, sourceEventSeqs === undefined ? { surfaceOp: 'append' } : { surfaceOp: 'append', sourceEventSeqs })
-  const pushLogOnly = (type: string, data: unknown): SessionEvent => push(type as SessionEventType, data as never)
+    time?: number,
+  ): SessionEvent => push(type, data, { surfaceOp: 'append' }, time)
+  const pushLogOnly = (type: string, data: unknown, time?: number): SessionEvent =>
+    push(type as SessionEventType, data as never, undefined, time)
 
   let turn = 0
   let step = 0
@@ -273,24 +288,24 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   let sourceTurn: number | undefined
   let sourceStep: number | undefined
   let synthesized = 0
-  const pending = new Map<string, { name: string; arguments: string }>()
+  const pending = new Map<string, { name: string; arguments: string; call: SessionEvent<'tool/call'> }>()
 
-  const openTurn = (atSourceTurn: number): void => {
+  const openTurn = (atSourceTurn: number, at: number): void => {
     if (turnOpen) return
     turn += 1
     step = 0
     sourceTurn = atSourceTurn
     sourceStep = undefined
-    push('turn/start', { turn })
+    push('turn/start', { turn }, undefined, at)
     turnOpen = true
     synthesized += 1
   }
-  const openStep = (atSourceStep: number): void => {
+  const openStep = (atSourceStep: number, at: number): void => {
     if (stepOpen) return
-    openTurn(sourceTurn ?? 1)
+    openTurn(sourceTurn ?? 1, at)
     step += 1
     sourceStep = atSourceStep
-    push('step/start', { turn, step })
+    push('step/start', { turn, step }, undefined, at)
     stepOpen = true
     synthesized += 1
   }
@@ -314,32 +329,70 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     turnOpen = false
     synthesized += 1
   }
-  const syncPosition = (position: { readonly turn: number; readonly step: number } | undefined): void => {
+  const syncPosition = (position: { readonly turn: number; readonly step: number } | undefined, at: number): void => {
     const nextTurn = position !== undefined && position.turn > 0 ? position.turn : (sourceTurn ?? 1)
     const nextStep = position !== undefined && position.step > 0 ? position.step : (sourceStep ?? 1)
+    // A turn and its first step open together, so both take the source step's
+    // start time; a partial turn copied from the middle of a source turn then
+    // keeps the copied span's duration instead of the source turn's whole one.
+    const start = (position === undefined ? undefined : sourceStepStarts.get(`${position.turn}:${position.step}`)) ?? at
     if (turnOpen && nextTurn !== sourceTurn) closeTurn()
-    if (!turnOpen) openTurn(nextTurn)
+    if (!turnOpen) openTurn(nextTurn, start)
     if (stepOpen && nextStep !== sourceStep) closeStep()
-    if (!stepOpen) openStep(nextStep)
+    if (!stepOpen) openStep(nextStep, start)
+    flushHead()
   }
 
   // Effective log-only state first: it seeds the target projections before the
   // first turn. Permission/approval/sandbox state is deliberately NOT copied.
+  // These events are read for their values, never for their time, so they are
+  // anchored at the first visible event instead of dragging the clock past it.
+  let entryTime = input.now ?? input.createdAt
+  for (const event of nodeEvents) {
+    if (event.time < entryTime) entryTime = event.time
+    const position = sourcePositions.get(event.seq)
+    if (position === undefined) continue
+    const stepStart = sourceStepStarts.get(`${position.turn}:${position.step}`)
+    if (stepStart !== undefined && stepStart < entryTime) entryTime = stepStart
+  }
   for (const [type, event] of [
     ['model/selection', state.modelSelection],
     ['agent-preset/selected', state.agentPreset],
     ['working-directory/change', state.workingDirectory],
   ] as const) {
     if (event === undefined || !KNOWN_SESSION_EVENT_TYPES.has(type)) continue
-    pushLogOnly(type, cloneJson(event.data))
+    pushLogOnly(type, cloneJson(event.data), entryTime)
     copied.add(event.seq)
   }
 
+  // The visible system head anchors the surface but is no turn of its own: the
+  // conversation view renders no message for a system prompt, so a turn holding
+  // only the head shows up as an empty completed turn. The head therefore waits
+  // for the first step that carries visible content and lands inside it. A
+  // surface without a system node gets the empty protected head at that same
+  // position instead of a turn of its own.
   const first = nodeEvents[0]
+  const headFromSource = first !== undefined && first.type === 'system/message'
+  let head: { message: SystemMessage; sourceSeq?: SessionSeqType; time?: number; synthetic: boolean } | undefined
   if (first === undefined || first.type !== 'system/message') {
-    syncPosition(undefined)
-    pushSurface('system/message', { turn, step, message: emptySystemMessage(input.targetId) })
-    synthesized += 1
+    head = { message: emptySystemMessage(input.targetId), synthetic: true }
+  } else {
+    const derived = messageAt(first)
+    let message: SystemMessage = first.data.message
+    if (derived !== null) {
+      if (derived.role !== 'system') {
+        throw new SurfaceCloneError('UNSUPPORTED_SURFACE_EVENT', 'A system surface node derived a non-system message.')
+      }
+      message = derived
+    }
+    head = { message: cloneJson(message), sourceSeq: first.seq, time: first.time, synthetic: false }
+  }
+  const flushHead = (): void => {
+    if (head === undefined) return
+    pushSurface('system/message', { turn, step, message: head.message })
+    if (head.sourceSeq !== undefined) copied.add(head.sourceSeq)
+    if (head.synthetic) synthesized += 1
+    head = undefined
   }
 
   let toolCallCount = 0
@@ -432,15 +485,13 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
   }
 
   for (const event of nodeEvents) {
+    // The head is deferred into the first content step, so its own node never
+    // opens a turn.
+    if (headFromSource && event === first) continue
     const derived = messageAt(event)
     switch (event.type) {
       case 'system/message': {
-        // The projected system head may come from a later source turn (for
-        // example when a compaction checkpoint replaced the prompt). It is the
-        // clone's first node, so it must anchor turn 1 rather than drag the
-        // turn counter forward and make the older user nodes look like a
-        // backward jump.
-        syncPosition(event === first ? { turn: 1, step: 1 } : sourcePositions.get(event.seq))
+        syncPosition(sourcePositions.get(event.seq), event.time)
         emitReadyHeaders()
         let systemMessage = event.data.message
         if (derived !== null) {
@@ -449,11 +500,15 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
           }
           systemMessage = derived
         }
-        pushSurface('system/message', {
-          turn,
-          step,
-          message: cloneJson(systemMessage),
-        })
+        pushSurface(
+          'system/message',
+          {
+            turn,
+            step,
+            message: cloneJson(systemMessage),
+          },
+          event.time,
+        )
         copied.add(event.seq)
         break
       }
@@ -461,10 +516,10 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
         if (derived !== null && derived.role !== 'user') {
           throw new SurfaceCloneError('UNSUPPORTED_SURFACE_EVENT', 'A user surface node derived a non-user message.')
         }
-        syncPosition(sourcePositions.get(event.seq))
+        syncPosition(sourcePositions.get(event.seq), event.time)
         emitReadyHeaders()
         const message = cloneJson(derived ?? event.data)
-        pushSurface('user/message', message)
+        pushSurface('user/message', message, event.time)
         copied.add(event.seq)
         if ((message as { source?: { kind?: string } }).source?.kind === 'compact-checkpoint') {
           checkpointCount += 1
@@ -483,16 +538,20 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
             )
           }
         }
-        syncPosition(sourcePositions.get(event.seq))
+        syncPosition(sourcePositions.get(event.seq), event.time)
         emitReadyHeaders()
         emitRequestHeader()
         const message = cloneJson(derived ?? event.data.message)
-        pushSurface('assistant/message', {
-          ...cloneJson(event.data),
-          turn,
-          step,
-          message,
-        })
+        pushSurface(
+          'assistant/message',
+          {
+            ...cloneJson(event.data),
+            turn,
+            step,
+            message,
+          },
+          event.time,
+        )
         copied.add(event.seq)
         for (const block of message.content) {
           if (block.type !== 'tool-call') continue
@@ -512,15 +571,11 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
           if (pending.has(block.id)) {
             throw new SurfaceCloneError('TOOL_CALL_DUPLICATE', `Tool call ${String(block.id)} was advertised twice.`)
           }
-          push('tool/call', {
-            turn,
-            step,
-            callId: block.id,
-            name: call.data.name,
-            arguments: call.data.arguments,
-          })
-          copied.add(call.seq)
-          pending.set(block.id, { name: call.data.name, arguments: call.data.arguments })
+          // The call record is emitted when its result arrives, right before it,
+          // so the pair keeps the source's own interleaving: the source records
+          // one call per execution start, which can be later than the previous
+          // call's result.
+          pending.set(block.id, { name: call.data.name, arguments: call.data.arguments, call })
           usedToolNames.add(call.data.name)
           toolCallCount += 1
         }
@@ -533,7 +588,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
             'A developer surface node derived a non-developer message.',
           )
         }
-        syncPosition(sourcePositions.get(event.seq))
+        syncPosition(sourcePositions.get(event.seq), event.time)
         emitReadyHeaders()
         const data = event.data as { message: SessionEventMap['developer/message']['message']; headerSeq?: SessionSeqType }
         let headerSeq: SessionSeqType | undefined
@@ -554,6 +609,7 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
             message: cloneJson(derived ?? data.message),
             ...(headerSeq === undefined ? {} : { headerSeq }),
           },
+          event.time,
         )
         copied.add(event.seq)
         developerMessageCount += 1
@@ -571,17 +627,34 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
         if (derived === null || derived.role !== 'tool') {
           throw new SurfaceCloneError('UNSUPPORTED_SURFACE_EVENT', 'A tool-result surface node derived a non-tool message.')
         }
-        if (!pending.delete(derived.toolCallId)) {
+        if (!pending.has(derived.toolCallId)) {
           throw new SurfaceCloneError(
             'TOOL_RESULT_UNPAIRED',
             `Tool result ${String(derived.toolCallId)} has no matching re-emitted tool call.`,
           )
         }
+        const settled = pending.get(derived.toolCallId)
+        pending.delete(derived.toolCallId)
+        if (settled !== undefined) {
+          push(
+            'tool/call',
+            {
+              turn,
+              step,
+              callId: derived.toolCallId,
+              name: settled.name,
+              arguments: settled.arguments,
+            },
+            undefined,
+            settled.call.time,
+          )
+          copied.add(settled.call.seq)
+        }
         const message = cloneJson(derived)
         const data: Record<string, unknown> = { turn, step, message }
         if (event.data.error !== undefined) data['error'] = cloneJson(event.data.error)
         if (event.data.meta !== undefined) data['meta'] = cloneJson(event.data.meta)
-        pushSurface('tool/result', data as never)
+        pushSurface('tool/result', data as never, event.time)
         copied.add(event.seq)
         toolResultCount += 1
         toolResultBytes += contentBytes(message)
@@ -594,6 +667,9 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
         )
     }
   }
+  // A surface that carries nothing but its system head still needs one legal
+  // turn for that head to live in.
+  if (head !== undefined) syncPosition(undefined, head.time ?? input.now ?? input.createdAt)
   // Headers that appear after the last visible node still belong inside the
   // final turn, so flush them before the skeleton closes.
   emitReadyHeaders()
@@ -607,11 +683,15 @@ export function planSurfaceClone(input: PlanInput): ClonePlan {
     // The title is log-only and comes last, so it never changes the surface or
     // the turn skeleton. It is a user title (empty messageSeqs), which V4
     // requires exactly for `source.kind: 'user'`.
-    pushLogOnly('session/title', {
-      title: input.title,
-      messageSeqs: [],
-      source: { kind: 'user' },
-    })
+    pushLogOnly(
+      'session/title',
+      {
+        title: input.title,
+        messageSeqs: [],
+        source: { kind: 'user' },
+      },
+      Math.max(lastTime, input.now ?? input.createdAt),
+    )
     synthesized += 1
   }
 

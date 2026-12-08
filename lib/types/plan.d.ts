@@ -68,7 +68,7 @@ export interface PlanInput {
     readonly targetId: SessionIdType;
     /** Target creation timestamp. */
     readonly createdAt: number;
-    /** Timestamp basis for synthesized events; defaults to `createdAt`. */
+    /** Timestamp basis for the log-only title; defaults to `createdAt`. */
     readonly now?: number;
     /** Durable title to append, usually the source title plus a fork sequence. */
     readonly title?: string;

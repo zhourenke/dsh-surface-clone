@@ -331,6 +331,126 @@ test('a compaction checkpoint is preserved in surface position and shadowed hist
   assert.equal(clonedCheckpoint.sourceEventSeqs, undefined)
 })
 
+test('a head that comes from a later turn never opens an empty turn', () => {
+  const f = fixture()
+  f.add('turn/start', { turn: 1 })
+  f.add('step/start', { turn: 1, step: 1 })
+  f.add('system/message', { turn: 1, step: 1, message: SYSTEM }, { surfaceOp: 'append' })
+  f.add('user/message', USER1, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 1, step: 1, message: ASSISTANT1, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 1, step: 1 })
+  f.add('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  f.add('turn/start', { turn: 2 })
+  f.add('step/start', { turn: 2, step: 1 })
+  f.add('user/message', USER2, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 2, step: 1, message: ASSISTANT_B, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 2, step: 1 })
+  f.add('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  // A checkpoint sealed after turn 2 replaces the first two visible nodes, so it
+  // inherits turn 2. The visible head then comes from the later turn 3, exactly
+  // like a real compaction whose rewritten prompt is the newest log entry.
+  f.add(
+    'user/message',
+    {
+      id: 'msg-checkpoint-head',
+      role: 'user',
+      content: [{ type: 'text', text: '[compacted: earlier work]' }],
+      source: { kind: 'compact-checkpoint', compactionId: 'compaction-head' },
+    },
+    {
+      surfaceOp: { op: 'replace', startSeq: SessionSeq(3), endSeq: SessionSeq(4) },
+      sourceEventSeqs: [SessionSeq(3), SessionSeq(4)],
+    },
+  )
+  f.add('turn/start', { turn: 3 })
+  f.add('step/start', { turn: 3, step: 1 })
+  f.add(
+    'system/message',
+    { turn: 3, step: 1, message: { ...SYSTEM, id: 'msg-system-v2' } },
+    {
+      surfaceOp: { op: 'replace', startSeq: SessionSeq(2), endSeq: SessionSeq(2) },
+      sourceEventSeqs: [SessionSeq(2)],
+    },
+  )
+  f.add('user/message', { ...USER1, id: 'msg-user-3' }, { surfaceOp: 'append' })
+  f.add('assistant/message', { turn: 3, step: 1, message: { ...ASSISTANT2, id: 'msg-assistant-3' }, stream: [] }, { surfaceOp: 'append' })
+  f.add('step/end', { turn: 3, step: 1 })
+  f.add('turn/end', { turn: 3, reason: { kind: 'completed' } })
+
+  const header = f.header('session-late-head')
+  const session = Session.create(header.id, f.events, header)
+  const source = { id: header.id, header, events: f.events, messages: session.deriveMessages() }
+  const plan = planOf(source, 'session-late-head-clone')
+  preflightPlan(plan)
+
+  const first = plan.sourceSurface.nodes[0]
+  assert.equal(f.events[first].type, 'system/message')
+  assert.ok(f.events[first].data.turn === 3)
+  // The clone's first step carries the head and the checkpoint it precedes; no
+  // turn holds only the invisible system prompt.
+  const firstStepStart = plan.events.findIndex((event) => event.type === 'step/start')
+  const firstStepEnd = plan.events.findIndex((event) => event.type === 'step/end')
+  const firstStepTypes = plan.events.slice(firstStepStart, firstStepEnd).map((event) => event.type)
+  assert.deepEqual(firstStepTypes, [
+    'step/start',
+    'system/message',
+    'user/message',
+    'user/message',
+    'assistant/message',
+  ])
+  assert.equal(plan.events[firstStepStart + 2].data.id, 'msg-checkpoint-head')
+  assert.equal(plan.events[0].type, 'turn/start')
+  assert.equal(plan.events[1].type, 'step/start')
+  const turns = plan.events.filter((event) => event.type === 'turn/start').length
+  assert.equal(turns, 2)
+  assert.equal(plan.events.filter((event) => event.type === 'turn/end').length, 2)
+  for (const [index, event] of plan.events.entries()) {
+    if (event.type !== 'turn/start') continue
+    const end = plan.events.findIndex((entry) => entry.type === 'turn/end' && entry.seq > event.seq)
+    const inner = plan.events.slice(index, end).filter((entry) => entry.surfaceOp === 'append')
+    assert.ok(inner.length > 0, 'every turn carries visible content')
+  }
+  assert.deepEqual(Session.create(plan.header.id, plan.events, plan.header).deriveMessages(), source.messages)
+})
+
+test('copied events keep the source timestamps so timing views stay real', () => {
+  const source = basicSource('session-timings')
+  const plan = planOf(source, 'session-timings-clone')
+  preflightPlan(plan)
+
+  const sourceTimes = new Map(source.events.map((event) => [event.seq, event.time]))
+  const sourceToolResult = source.events.find((event) => event.type === 'tool/result')
+  const clonedToolResult = plan.events.find((event) => event.type === 'tool/result')
+  assert.equal(clonedToolResult.time, sourceTimes.get(sourceToolResult.seq))
+  const sourceToolCall = source.events.find((event) => event.type === 'tool/call')
+  const clonedToolCall = plan.events.find((event) => event.type === 'tool/call')
+  assert.equal(clonedToolCall.time, sourceTimes.get(sourceToolCall.seq))
+
+  // Every copied node keeps the timestamp its source event carried, so the
+  // views derived from timing (turn duration, model time, tool time, TTFT,
+  // decode speed) measure the real history instead of the write order.
+  const assistantTimes = new Map(
+    source.events
+      .filter((event) => event.type === 'assistant/message')
+      .map((event) => [event.data.message.id, event.time]),
+  )
+  for (const event of plan.events.filter((entry) => entry.type === 'assistant/message')) {
+    assert.equal(event.time, assistantTimes.get(event.data.message.id))
+  }
+  const callTimes = new Map(
+    source.events.filter((event) => event.type === 'tool/call').map((event) => [event.data.callId, event.time]),
+  )
+  for (const event of plan.events.filter((entry) => entry.type === 'tool/call')) {
+    assert.equal(event.time, callTimes.get(event.data.callId))
+  }
+  // A step opens at its source step's start, which is what the model-time fold
+  // measures from.
+  const stepStart = plan.events.find((event) => event.type === 'step/start' && event.data.turn === 1)
+  const sourceStepStart = source.events.find((event) => event.type === 'step/start' && event.data.turn === 1)
+  assert.equal(stepStart.time, sourceStepStart.time)
+  assert.deepEqual(Session.create(plan.header.id, plan.events, plan.header).deriveMessages(), source.messages)
+})
+
 test('a tool-declaration series is reproduced and the developer message keeps its binding', () => {
   const source = toolChangeSource()
   const plan = planOf(source, 'session-tool-change-clone')
