@@ -1,7 +1,7 @@
 {
   "name": "@zhourenke/dsh-surface-clone",
   "description": "Rebuild the current model-visible surface as a new zero-model-call session, preserving native tool call/result pairing and the full visible tool output",
-  "version": "0.2.2-rc.5.2",
+  "version": "0.2.2-rc.5.3",
   "publishConfig": {
     "access": "public"
   },
