@@ -189,6 +189,8 @@ preflight (checkSessionLog + 分离 Session 折叠 + restoreReleasedV4Artifact +
 | 含动态工具增删的长会话 | 6,054 | 340 | — | 通过：1 个可见 developer message、33 个工具、`toolHistory()` 深等、V4 preflight 通过 |
 | 含图片卸载决策的会话（本机多份，含 seeded fork） | 万级 | 数十至数百 | — | 用宿主真实的 `image/offload` 投影折叠：计划、V4 preflight、`targetMessages` 与回读消息深等均通过；这些日志里被卸载的节点都已被后续压缩遮蔽，可见层没有 `offloaded` 块（物化路径由合成用例覆盖） |
 
+DSH 0.3.0-rc.2 复核（本机真实日志，jsonl + zstd 后端，走 `sessionData.open` + 分离 Session）：多份主会话日志（最多两千余事件）的计划、预检、真实写盘与冷读回验全部通过，回读消息与源逐项相等；被拒绝的只有预期内的形态——子代理会话，以及带未结算 PTC 子调用的会话。
+
 真实日志测试脚本不进入仓库（依赖本机 session 路径）；可重复的合成用例在 `test/surface-clone.test.mjs`。
 
 ## 11. 提交前检查
