@@ -53,9 +53,7 @@ For example, the clone keeps the team collaboration setting, but not the team me
 
 **Why isn’t the command listed when I type `/`?** DSH Web only suggests `/surface-clone` at the start of the entire message. Starting a new line after other text doesn’t count. If the command is missing even in an empty input, check that **Surface Clone** is on under **Plugins → Installed plugins** and look for a loading error or restart notice.
 
-**How do I mention a command without running it?** Put your question first, as in “What does `/surface-clone preview` do?”
-
-If you insert the command before existing text, DSH offers completion but passes the rest of the draft to the plugin too. `/surface-clone preview` runs a preview; `/surface-clone preview please explain` does not. In the latter case, the plugin tries to send the entire draft as a regular message. If you see only a command card and no outgoing message, expand the card to copy the original text.
+If you complete `/surface-clone` before existing text, DSH includes that text in the command arguments when you send it. For example, in `/surface-clone preview please explain`, the plugin receives `preview please explain`, not `preview`. Instead of running a preview, it tries to send the entire message as ordinary text. If the message doesn’t go through, expand the command card to copy the original text.
 
 ## Disable or uninstall
 

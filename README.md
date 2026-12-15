@@ -53,9 +53,7 @@ dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 
 **为什么输入 `/` 时找不到这条命令？** DSH Web 只在整条消息开头补全 `/surface-clone`。前面已有正文时，另起一行也不会出现这条命令。若在空输入框中仍找不到，请到 **插件 → 已安装插件** 确认 **Surface 续接** 已开启，并查看有无加载错误或重启提示。
 
-**怎样提到命令而不执行它？** 把问题写在命令前面，例如「请解释 `/surface-clone preview` 的作用」。
-
-把命令插到已有正文前面时，虽然可以补全，但 DSH 会把后面的文字一并交给插件。`/surface-clone preview` 会执行预览，`/surface-clone preview 看一下` 则不会。后一种情况下，插件会尝试把整段文字作为普通消息发送。若只看到命令卡片，没看到自己的消息，可以展开卡片复制原文。
+在已有正文前补全 `/surface-clone`，发送时正文也会算作命令参数。例如，`/surface-clone preview 看一下` 的参数是 `preview 看一下`，而不是 `preview`。插件不会执行预览，而会尝试将整条消息作为普通消息发送。若消息未发出，可展开命令卡片复制原文。
 
 ## 停用或卸载
 
