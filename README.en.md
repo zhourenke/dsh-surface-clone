@@ -26,8 +26,6 @@ Suppose you’ve discussed page numbers in a session called “API design” and
 /surface-clone
 ```
 
-**Send the command on its own.** If you add a comment or mistype an argument, the entire line may go to the model as a regular message.
-
 When you see `Created`, open “API design (1)” in the same workspace and ask, “How would the API change if we switched to cursor-based pagination?”
 
 To check whether you’ll create or reuse a clone, run `/surface-clone preview` first. The result starts with `Preview only` and lists the workspace, working directory, permissions, and tool call counts. No session is created. To proceed, run `/surface-clone` or its equivalent, `/surface-clone apply`.

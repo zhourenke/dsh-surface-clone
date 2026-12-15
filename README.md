@@ -26,8 +26,6 @@ dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 /surface-clone
 ```
 
-**请单独发送命令。** 如果附加说明或写错参数，整行内容可能会作为普通消息发给模型。
-
 看到 `Created` 后，在同一工作区打开「接口设计 (1)」，就可以接着问：「如果改用游标分页，接口要怎么调整？」
 
 如果想先确认会新建还是复用副本，运行 `/surface-clone preview`。预览结果以 `Preview only` 开头，列出工作区、工作目录、权限和工具调用统计，不创建会话。确认后运行 `/surface-clone` 或 `/surface-clone apply`，两者作用相同。
