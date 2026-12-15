@@ -1,6 +1,43 @@
-# koffi ships a platform-specific prebuilt binary for this machine
-# (@koromix/koffi-win32-x64); its optional install script is not required and
-# pnpm's build-script gate would otherwise fail the install with
-# ERR_PNPM_IGNORED_BUILDS. False records that decision explicitly.
-allowBuilds:
-  koffi: false
+# Host packages this plugin builds and tests against: the single supported
+# baseline `0.3.0-rc.2` (the older 0.2.x window is closed).
+# pnpm's supply-chain release-age gate refuses freshly published prereleases
+# until they age out, so each exact version is listed here. The list is the
+# transitive @deepseek-ai closure of this plugin's host peers for that baseline.
+minimumReleaseAgeExclude:
+  - '@deepseek-ai/cordis@4.2.0'
+  - '@deepseek-ai/cordis-plugin-include@1.2.0'
+  - '@deepseek-ai/cordis-plugin-loader@1.2.0'
+  - '@deepseek-ai/cosmokit@1.10.0'
+  - '@deepseek-ai/dsh-agent@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-attachment@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-brand@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-commands@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-compaction@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-error@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-llm@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-scope@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-data@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-data-persisted@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-format@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-format-catalog@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-format-v0-to-v1@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-format-v1-to-v2@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-format-v2-to-v3@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-format-v3-to-v4@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-persistence@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-persistence-jsonl@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-projection@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-projection-cache@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-session-store@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-storage@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-storage-domain@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-system-prompt@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-timeout@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-typert-protocol@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-util-crypto@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-util-time@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-util-values@0.3.0-rc.2'
+  - '@deepseek-ai/dsh-workspace@0.3.0-rc.2'
+  - '@deepseek-ai/node-addon-system@0.1.2'
+  - '@deepseek-ai/schemastery@3.20.0'
