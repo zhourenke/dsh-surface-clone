@@ -2,68 +2,68 @@
 
 [中文](https://github.com/zhourenke/dsh-surface-clone/blob/main/README.md)
 
-In DeepSeek Harness (DSH), `/surface-clone` copies the context the model can still see into a new session so you can try a different approach. It doesn’t call the model or rerun tools.
+Use `/surface-clone` in DeepSeek Harness (DSH) to explore a different approach in a new session. The plugin copies the context the model can still see without calling the model or rerunning any tools.
 
-**Separate conversations, shared files.** New messages stay in their own session, but both sessions use the same working directory. Editing or deleting files in the clone affects the original session too.
+New messages stay in their own session, but both sessions share a working directory. Editing or deleting files in the clone affects the original session too.
 
-## What carries over
+## Install and verify
 
-- **Conversation:** Messages and summaries still in context carry over. Cloning won’t restore the text a summary replaced.
-- **Tool history:** Each call stays paired with its result, including the full output still visible to the model.
-- **Attachments:** The clone references the original files. Images already replaced with placeholders remain placeholders.
-- **Session settings:** The clone keeps the recorded model selection, agent preset, working directory, permission preset, sandbox and approval policies, and settings for team collaboration and plan mode.
+In the DSH sidebar, open **Plugins → Add plugin**, enter `github:zhourenke/dsh-surface-clone`, select **Install**, then **Enable now**.
 
-Goals, background jobs, schedules, team members and tasks, and the history of approvals and retries stay in the original session.
-
-## Install and enable
-
-In the DSH Web sidebar, open **Plugins → Add plugin**. Paste `github:zhourenke/dsh-surface-clone` into the package field, select **Install**, then **Enable now**.
-
-Alternatively, install from a terminal with `dsh` and `pnpm` available. If you use a different profile, replace `web` in both the install and uninstall commands.
+You can also install from a terminal with `dsh`, `pnpm`, and Git. The examples use the `web` profile. If you use another profile, replace `web` in the commands below.
 
 ```sh
 dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 ```
 
-No configuration is needed. Send `/surface-clone help` on its own in the chat input. If you see `Usage:` and a list of commands, the plugin is active.
+Run `/surface-clone help` in the chat input. If you see `Usage:` and a list of commands, the plugin is active. No configuration is needed. DSH Web supports hot reload by default, so a restart is usually unnecessary.
 
-## Continue in the clone
+## Continue in a new session
 
-Open a top-level session with existing messages in your workspace. Subagent sessions can’t be cloned. Wait for replies, tool calls, and context compaction to finish, and send or clear any queued messages.
-
-**Send each command on its own in the chat input.** If you mistype an argument or add a comment, the entire line may go to the model as a regular message.
-
-**Preview (optional):** Send `/surface-clone preview`. `Preview only` means no session was created. Expand the result to see whether you’d create or reuse a clone and check the workspace, working directory, permissions, and tool call counts.
-
-**Clone:** Send this in the original session (equivalent to `/surface-clone apply`):
+Suppose you’ve discussed page numbers in a session called “API design” and want to explore cursor-based pagination separately. Wait for the current response and tool calls to finish, then run this command in “API design”:
 
 ```text
 /surface-clone
 ```
 
-Expand the result and open the clone in the listed `Workspace` before continuing. `Target` is the clone’s session ID. `Title` gives its name when available.
+**Send the command on its own.** If you add a comment or mistype an argument, the entire line may go to the model as a regular message.
 
-- `Created`: A new session is ready. If the original has a title, the clone gets a numbered one, e.g. “API design” → “API design (1)”.
-- `Reused`: The content and settings to copy haven’t changed. The command reuses the existing clone without overwriting messages you’ve added there.
+When you see `Created`, open “API design (1)” in the same workspace and ask, “How would the API change if we switched to cursor-based pagination?”
+
+To check whether you’ll create or reuse a clone, run `/surface-clone preview` first. The result starts with `Preview only` and lists the workspace, working directory, permissions, and tool call counts. No session is created. To proceed, run `/surface-clone` or its equivalent, `/surface-clone apply`.
+
+## What carries over
+
+- **Conversation and tool results:** The clone keeps messages and summaries still in context. It won’t restore text replaced by a summary. Each tool call stays paired with its full result as seen by the model.
+- **Attachments:** The clone references the original files rather than copying them. If the model sees only a placeholder for an image, the clone also keeps just the placeholder.
+- **Session settings:** The clone keeps the recorded model selection, agent preset, working directory, permission preset, sandbox and approval policies, and settings for team collaboration and plan mode.
+
+For example, the clone keeps the team collaboration setting, but not the team members or their tasks. Goals, background jobs, schedules, and the history of approvals and retries stay in the original session.
 
 ## FAQ
 
-- **Command unavailable?** Check that **Surface Clone** is on under **Plugins → Installed plugins** and look for a loading error or restart notice.
-- **Preview failed?** Expand `Surface clone failed` for the reason. Restore any missing attachments and try again. If tool calls and results don’t match or the context can’t be reproduced in full, cloning stops. Continue in the original session.
-- **Can’t find the clone?** Refresh the page and look for the title or ID in the listed workspace. If you see `Reused`, look for an existing session.
-- **Saved but not added to the workspace?** Send the `/surface-clone attach <session-id>` command from the error message. It includes the clone’s ID and adds the saved session to its workspace without creating another copy.
+**Why didn’t running the command again create “API design (2)”?** If the content and settings to copy from the original session haven’t changed, the plugin reuses “API design (1)” and reports `Reused`. It won’t overwrite your discussion of cursor-based pagination in the clone.
+
+**The result says `Created`. Where’s the clone?** Expand the result to check the workspace (`Workspace`) and session ID (`Target`). The title (`Title`) appears when available. If a name is taken, the clone gets the next available number. Refresh the page if the session list hasn’t updated.
+
+**Why did cloning fail?** Only top-level sessions with messages in a workspace can be cloned. Subagent sessions aren’t supported. Wait for replies, tool calls, and context compaction to finish, then send or clear any queued messages. If you still see `Surface clone failed`, expand the result for details:
+
+- Missing attachment: Restore the file and run the preview again.
+- Unmatched tool calls and results or incomplete context: The plugin won’t make a partial copy. Continue in the original session.
+
+**The clone was saved but not added to the workspace. What should I do?** Run the `/surface-clone attach <session-id>` command from the error message. It already includes the clone’s ID. You don’t need to make another copy.
+
+**Why isn’t the command available?** Under **Plugins → Installed plugins**, check that **Surface Clone** is on and look for a loading error or restart notice.
 
 ## Disable or uninstall
 
-To disable the plugin, switch off **Surface Clone** under **Plugins → Installed plugins**. To uninstall it, open the plugin details and confirm removal, or run:
+Open **Surface Clone** under **Plugins → Installed plugins**. Turn off the switch to disable the plugin or select **Uninstall** to remove it. Neither action deletes existing sessions. You can also uninstall from a terminal:
 
 ```sh
-dsh plugin --profile web remove @zhourenke/dsh-surface-clone
+dsh plugin --profile web remove "@zhourenke/dsh-surface-clone"
 ```
 
-Disabling or uninstalling the plugin leaves existing sessions intact.
-
----
+## DSH compatibility
 
 Tested with v0.3.0-rc.2 (December 2026).
 
