@@ -168,8 +168,12 @@ preflight (checkSessionLog + 分离 Session 折叠 + restoreReleasedV4Artifact +
 - 会话开关：权限预设、sandbox、审批、团队协作、计划模式都按 log-only 复制且 `surfaceOp` 为空，`plan.settings` 与记录一致；源没记录过任何开关时计划里一条也不多出；报告体在 preview 与 apply 里都带上这些开关行
 - 列表行：投影注册表按 `summaryKeys()` 折叠出的块原样发布、发布抛错不影响克隆、缓存写抛错只记日志且行不带投影块
 - 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
-- 命令路径：preview 不写盘、preview 与 apply 的报告体逐字相同（新建与复用两种预览都是）、preview 预告会复用仍不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
+- 命令路径：preview 不写盘、preview 与 apply 的报告体逐字相同（新建与复用两种预览都是）、preview 预告会复用仍不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数触发 `followup` 测试替身
 - 分离 Session：夹具与回读都走宿主自己的 `checkSessionLog` + `ArraySessionData` + `Session.fromData`，所以每条用例同时覆盖宿主的 header/序号/继承切点校验与 surface 重放
+
+**命令识别与消息入队要分开验证。** Web 根据 `input` 是否存在识别带参数的命令，`hint` 不是参数白名单。`/surface-clone preview` 和 `/surface-clone preview 说明` 都交给插件，只有后者会进入插件的转发分支。
+
+在 DSH 0.3.0-rc.2 的隔离复现中，`execute` 取出 `agent.followup` 后直接调用，丢失了 `ReactLoopAgent.followup` 访问 `this.send` 所需的接收者。命令卡片在异步调用前就报告已发送，实际未入队。现有替身不依赖 `this`，不能验证投递成功；复核时应检查 `next-turn` 入队和警告日志。
 
 尚未自动化的验收（需要真实 Web 宿主）：
 
