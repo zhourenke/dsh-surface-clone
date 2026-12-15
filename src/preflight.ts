@@ -1,24 +1,23 @@
 /**
  * Host-side preflight and read-back verification.
  *
- * Two independent host validators must accept the candidate before anything is
- * written: the in-memory Session constructor (surface fold and message shape)
- * and the released V4 artifact validator (header, vocabulary, lifecycle, tool
- * pairing, and ownership). The JSONL reader runs the same relationship
- * validator on the way back, so the read-back step is the real cold-read gate.
+ * Three independent host validators must accept the candidate before anything
+ * is written: the Session-data structural checks (header, envelopes, sequences,
+ * inherited cut, then surface replay), the detached Session the store builds
+ * over that data (the fold a resumed clone would replay), and the released V4
+ * artifact validator (vocabulary, lifecycle, tool pairing, and ownership). The
+ * cold read back through persistence runs the same validators again, so the
+ * read-back step is the real cold-read gate.
  *
  * @module @zhourenke/dsh-surface-clone/preflight
  */
 
 import { isDeepStrictEqual } from 'node:util'
-import {
-  KNOWN_SESSION_EVENT_TYPES,
-  Session,
-  SessionLogOffset,
-} from '@deepseek-ai/dsh-session'
+import { KNOWN_SESSION_EVENT_TYPES } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { SurfaceCloneError, errorText } from './errors.js'
+import type { CloneInspector } from './inspect.js'
 import type { ClonePlan } from './plan.js'
 
 /** The format-v4 validator's own artifact shape (its header requires delegationDepth). */
@@ -37,11 +36,16 @@ function asV4Artifact(
   } as unknown as V4Artifact
 }
 
-/** Run both host validators on a candidate before it reaches storage. */
-export function preflightPlan(plan: ClonePlan): void {
+/**
+ * Run every host validator on a candidate before it reaches storage.
+ * @param plan - planned clone.
+ * @param inspect - detached Session construction for this host.
+ * @throws {SurfaceCloneError} naming the validator that refused the candidate.
+ */
+export function preflightPlan(plan: ClonePlan, inspect: CloneInspector): void {
   let session
   try {
-    session = Session.create(plan.header.id, plan.events, plan.header, SessionLogOffset(0), [])
+    session = inspect(plan.header, plan.events, 0)
   } catch (error) {
     throw new SurfaceCloneError(
       'PREFLIGHT_SESSION_REJECTED',
@@ -86,16 +90,17 @@ export function preflightPlan(plan: ClonePlan): void {
 }
 
 /**
- * Verify a stored log is exactly the planned prefix, then re-run both
- * validators over the stored representation.
+ * Verify a stored log is exactly the planned prefix, then re-run the validators
+ * over the stored representation.
  *
  * A target that has already been continued is still the same clone: its early
  * events must be byte-identical to the plan, and the full stored log must pass
- * the V4 relationships the backend already checked on read.
+ * the V4 relationships and the surface the host derives from it.
  * @param plan - planned clone.
  * @param header - stored header.
  * @param events - stored events read back from persistence.
  * @param inheritedEventCount - stored inherited prefix length.
+ * @param inspect - detached Session construction for this host.
  * @returns the stored events, for diagnostics.
  */
 export function verifyStoredClone(
@@ -103,6 +108,7 @@ export function verifyStoredClone(
   header: SessionHeader,
   events: readonly SessionEvent[],
   inheritedEventCount: number,
+  inspect: CloneInspector,
 ): readonly SessionEvent[] {
   if (header.id !== plan.header.id) {
     throw new SurfaceCloneError(
@@ -150,7 +156,16 @@ export function verifyStoredClone(
       { cause: error },
     )
   }
-  const session = Session.create(header.id, events, header, SessionLogOffset(inheritedEventCount), [])
+  let session
+  try {
+    session = inspect(header, events, inheritedEventCount)
+  } catch (error) {
+    throw new SurfaceCloneError(
+      'TARGET_UNREADABLE',
+      `The stored target failed the host Session replay on read-back: ${errorText(error)}`,
+      { cause: error },
+    )
+  }
   const messages = session.deriveMessages()
   const tail = events.slice(plan.events.length)
   // A reused target may carry the title event this plan intentionally omitted,

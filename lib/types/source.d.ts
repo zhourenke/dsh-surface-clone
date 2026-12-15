@@ -30,7 +30,7 @@ export interface LiveSession {
     /** Next event sequence number (the log length). */
     readonly seq: number;
     /** Immutable snapshot of the complete contiguous log. */
-    snapshotEvents(): readonly SessionEvent[];
+    readEvents(): Promise<readonly SessionEvent[]>;
     /** Current model-visible messages. */
     deriveMessages(): Message[];
     /** Folded tool-declaration history, when this host exposes it. */
@@ -68,7 +68,7 @@ export interface SourceSnapshot {
  * @returns the exact source cut.
  * @throws {SurfaceCloneError} when the agent is running or still owns pending input.
  */
-export declare function snapshotLiveSource(agent: LiveAgent): SourceSnapshot;
+export declare function snapshotLiveSource(agent: LiveAgent): Promise<SourceSnapshot>;
 /**
  * Refuse a source that cannot become an independent top-level session.
  *

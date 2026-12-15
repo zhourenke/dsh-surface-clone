@@ -34,7 +34,7 @@ export interface LiveSession {
   /** Next event sequence number (the log length). */
   readonly seq: number
   /** Immutable snapshot of the complete contiguous log. */
-  snapshotEvents(): readonly SessionEvent[]
+  readEvents(): Promise<readonly SessionEvent[]>
   /** Current model-visible messages. */
   deriveMessages(): Message[]
   /** Folded tool-declaration history, when this host exposes it. */
@@ -75,7 +75,7 @@ export interface SourceSnapshot {
  * @returns the exact source cut.
  * @throws {SurfaceCloneError} when the agent is running or still owns pending input.
  */
-export function snapshotLiveSource(agent: LiveAgent): SourceSnapshot {
+export async function snapshotLiveSource(agent: LiveAgent): Promise<SourceSnapshot> {
   if (agent.status !== 'idle') {
     throw new SurfaceCloneError(
       'SOURCE_BUSY',
@@ -88,7 +88,7 @@ export function snapshotLiveSource(agent: LiveAgent): SourceSnapshot {
       `The source session still has ${agent.inbox.nextTurn.length + agent.inbox.nextStep.length} queued message(s). Send or clear them before cloning.`,
     )
   }
-  const events = agent.session.snapshotEvents()
+  const events = await agent.session.readEvents()
   const toolHistory = agent.session.toolHistory?.()
   return {
     id: agent.session.id,

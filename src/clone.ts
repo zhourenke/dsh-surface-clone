@@ -2,7 +2,8 @@
  * Durable creation, read-back verification, workspace attachment, and retry.
  *
  * This layer never calls a model and never runs a tool. It reuses the official
- * cold-write path (`create → append → flush → close → cold read → attach`).
+ * cold-write path (`create → append → flush → close → cold read → attach`) and
+ * the host's own Session data to read the result back.
  *
  * @module @zhourenke/dsh-surface-clone/clone
  */
@@ -10,19 +11,22 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader, SessionId, SessionMessageProjection } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader, SessionId, SessionMessageProjection } from '@deepseek-ai/dsh-session'
+import type { ReadonlySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import type SessionPersistence from '@deepseek-ai/dsh-session-persistence'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import { assertAttachments } from './attachments.js'
 import type { AttachmentCheckerLike } from './attachments.js'
 import { SurfaceCloneError, errorText } from './errors.js'
+import type { CloneInspector } from './inspect.js'
+import { sessionInspector } from './inspect.js'
 import { planSurfaceClone } from './plan.js'
 import type { ClonePlan, CloneStats } from './plan.js'
 import { preflightPlan, verifyStoredClone } from './preflight.js'
 import type { SessionSettings, ToolHistorySnapshot } from './source.js'
 import { chooseCloneTitle, sourceTitleOf } from './title.js'
 
-/** One cold projection block: the cache's own watermark and whole wire values. */
+/** One cold projection block: the watermark and the whole values a list row carries. */
 export interface ColdProjectionLike {
   /** Seq of the last event the values reflect, in the cache's sequence space. */
   readonly asOfSeq: number
@@ -30,13 +34,21 @@ export interface ColdProjectionLike {
   readonly values: Readonly<Record<string, unknown>>
 }
 
-/** The narrow projection-cache face used after a successful write. */
+/** The narrow projection-registry face used for the published list row. */
+export interface ProjectionReaderLike {
+  /** Keys a Session summary carries. */
+  summaryKeys(): ReadonlySet<string>
+  /** Fold the selected units over one Session or its data view. */
+  getProjections(
+    subject: Session | ReadonlySessionData,
+    keys?: ReadonlySet<string>,
+  ): { readonly asOfSeq: number; readonly values: Readonly<Record<string, unknown>> }
+}
+
+/** The narrow projection-cache face used to make a cold row durable. */
 export interface ProjectionCacheLike {
-  coldSnapshot(
-    meta: SessionHeader,
-    inheritedEventCount: SessionLogOffset,
-    events: readonly SessionEvent[],
-  ): ColdProjectionLike
+  /** Durably checkpoint every persisted state of one Session now. */
+  write(session: Session): Promise<void>
 }
 
 /** The narrow workspace-registry face used for attachment. */
@@ -53,18 +65,21 @@ export interface TitleReaderLike {
 
 /** Host services the operation needs. */
 export interface CloneDependencies {
+  /** Session data: validates a stored log and exposes its state cells. */
+  readonly sessionData: SessionDataService
   /** Durable session storage. */
   readonly persistence: SessionPersistence
   /** Workspace membership registry. */
   readonly workspaceRegistry: WorkspaceRegistryLike
   /** Installed message projections for the live surface. */
   readonly projections: readonly SessionMessageProjection[]
+  /** Optional projection registry, used to publish and to checkpoint the cold row. */
+  readonly projectionReader?: ProjectionReaderLike
   /** Optional persisted-projection cache. */
   readonly projectionCache?: ProjectionCacheLike
   /** Publish a durable session to the current session list after workspace attachment. */
   readonly publishSession?: (
     header: SessionHeader,
-    events: readonly SessionEvent[],
     projections: ColdProjectionLike | undefined,
   ) => void
   /** Optional attachment store used to verify visible attachment references. */
@@ -129,11 +144,16 @@ export interface ClonePreviewResult {
   readonly reused: boolean
 }
 
-/** One stored target read back from persistence. */
+/** One stored target read back through the host's Session data. */
 interface StoredClone {
+  /** Stored header. */
   readonly header: SessionHeader
+  /** Stored inherited cut. */
   readonly inheritedEventCount: number
+  /** Complete stored log at the cut the read observed. */
   readonly events: readonly SessionEvent[]
+  /** The host's own read-only view of that log, for projection reads. */
+  readonly data: ReadonlySessionData
 }
 
 /** One planned target and the workspace it belongs to. */
@@ -147,28 +167,39 @@ interface PreparedClone {
 }
 
 /**
- * Read one stored clone through a read-only handle.
- * @param persistence - storage service.
+ * Read one stored clone through the host's Session data.
+ *
+ * The provider validates the stored header, envelopes, sequences, and inherited
+ * cut before the log is handed back, so this is the cold-read gate rather than
+ * a raw byte read.
+ * @param dependencies - host services.
  * @param id - target session.
  * @param signal - optional cancellation.
- * @returns header, inherited cut, and complete stored log.
+ * @returns header, inherited cut, complete stored log, and its data view.
+ * @throws {SurfaceCloneError} when the stored session cannot be read or replayed.
  */
 async function readStoredClone(
-  persistence: SessionPersistence,
+  dependencies: CloneDependencies,
   id: SessionId,
   signal?: AbortSignal,
 ): Promise<StoredClone> {
-  const options = signal === undefined ? undefined : { signal }
-  const handle = await persistence.open(id, 'read', options)
   try {
-    const result = await handle.read(0, undefined, options)
+    const data = await dependencies.sessionData.open(
+      id,
+      signal === undefined ? { mode: 'read' } : { mode: 'read', signal },
+    )
     return {
-      header: handle.header,
-      inheritedEventCount: handle.inheritedEventCount,
-      events: result.events,
+      header: data.header,
+      inheritedEventCount: data.inheritedEventCount,
+      events: await data.readEvents(),
+      data,
     }
-  } finally {
-    await handle.close()
+  } catch (error) {
+    throw new SurfaceCloneError(
+      'TARGET_UNREADABLE',
+      `Session ${String(id)} could not be read back: ${errorText(error)}`,
+      { cause: error },
+    )
   }
 }
 
@@ -196,41 +227,72 @@ async function findWorkspace(
 }
 
 /**
- * Cold-read the stored log through the projection cache.
+ * Fold the cold projection block the session list carries for this log.
  *
- * The returned block is the same fold the session list performs for a cold row,
- * so publishing it verbatim keeps the announced row and the durable cache row
- * identical. A missing cache or a failed fold only costs the projection column.
+ * The values come from the host's own projection registry over the stored log,
+ * so the announced row states exactly what a later list read folds, with no
+ * hand-written projection. A missing registry or a failed fold only costs the
+ * projection column.
  * @param dependencies - host services.
- * @param stored - stored target header, inherited cut, and complete log.
- * @returns the cold block, or undefined when the cache cannot serve it.
+ * @param stored - stored target.
+ * @returns the cold block, or undefined when the registry cannot serve one.
  */
 function coldProjectionOf(
   dependencies: CloneDependencies,
   stored: StoredClone,
 ): ColdProjectionLike | undefined {
+  const reader = dependencies.projectionReader
+  if (reader === undefined) return undefined
   try {
-    return dependencies.projectionCache?.coldSnapshot(
-      stored.header,
-      SessionLogOffset(stored.inheritedEventCount),
-      stored.events,
-    )
+    const snapshot = reader.getProjections(stored.data, reader.summaryKeys())
+    if (Object.keys(snapshot.values).length === 0) return undefined
+    return { asOfSeq: snapshot.asOfSeq, values: snapshot.values }
+  } catch (error) {
+    dependencies.logger?.warn(`surface-clone: projection read failed for session ${String(stored.header.id)}: ${errorText(error)}`)
+    return undefined
+  }
+}
+
+/**
+ * Store the cold checkpoint that keeps the published row durable.
+ *
+ * The projection cache normally checkpoints a Session when the store creates,
+ * finishes a turn of, or disposes it; a clone never becomes live, so it has to
+ * ask for the same checkpoint itself. A failure only costs the cached columns
+ * until the session is next opened.
+ * @param dependencies - host services.
+ * @param stored - stored target.
+ * @param inspect - detached Session construction for this host.
+ */
+async function checkpointProjections(
+  dependencies: CloneDependencies,
+  stored: StoredClone,
+  inspect: CloneInspector,
+): Promise<void> {
+  const cache = dependencies.projectionCache
+  if (cache === undefined) return
+  try {
+    await cache.write(inspect(stored.header, stored.events, stored.inheritedEventCount))
   } catch (error) {
     dependencies.logger?.warn(`surface-clone: projection cache checkpoint failed: ${errorText(error)}`)
-    return undefined
   }
 }
 
 /**
  * Attach one stored target, naming the target id on failure so the caller can
  * retry attachment without creating a second session.
+ * @param dependencies - host services.
+ * @param stored - stored target.
+ * @param workspace - workspace to attach it to.
+ * @param inspect - detached Session construction for this host.
  */
 async function attachTarget(
   dependencies: CloneDependencies,
   stored: StoredClone,
   workspace: Workspace,
+  inspect: CloneInspector,
 ): Promise<void> {
-  const { header, events } = stored
+  const { header } = stored
   try {
     await workspace.attachSession(header.id)
   } catch (error) {
@@ -240,12 +302,13 @@ async function attachTarget(
       { cause: error },
     )
   }
+  await checkpointProjections(dependencies, stored, inspect)
   const projections = coldProjectionOf(dependencies, stored)
   // Announcing the row is best-effort. The session is already durable and
   // attached, so a failing publisher must not turn a finished clone into a
   // reported failure whose retry looks like a duplicate.
   try {
-    dependencies.publishSession?.(header, events, projections)
+    dependencies.publishSession?.(header, projections)
   } catch (error) {
     dependencies.logger?.warn(
       `surface-clone: session ${String(header.id)} is attached but was not published to the session list: ${errorText(error)}`,
@@ -261,31 +324,24 @@ async function attachTarget(
  * successful retry must not conflict over a log-only suffix.
  * @param dependencies - host services.
  * @param plan - planned candidate.
+ * @param inspect - detached Session construction for this host.
  * @param signal - optional cancellation.
  * @returns the stored target.
  */
 async function readVerifiedClone(
   dependencies: CloneDependencies,
   plan: ClonePlan,
+  inspect: CloneInspector,
   signal: AbortSignal | undefined,
 ): Promise<StoredClone> {
-  let stored: StoredClone
-  try {
-    stored = await readStoredClone(dependencies.persistence, plan.header.id, signal)
-  } catch (error) {
-    throw new SurfaceCloneError(
-      'TARGET_UNREADABLE',
-      `Session ${String(plan.header.id)} already exists but could not be read back: ${errorText(error)}`,
-      { cause: error },
-    )
-  }
+  const stored = await readStoredClone(dependencies, plan.header.id, signal)
   const baseEvents = plan.title === undefined ? plan.events : plan.events.slice(0, -1)
   const basePlan: ClonePlan = {
     ...plan,
     events: baseEvents,
     title: undefined,
   }
-  verifyStoredClone(basePlan, stored.header, stored.events, stored.inheritedEventCount)
+  verifyStoredClone(basePlan, stored.header, stored.events, stored.inheritedEventCount, inspect)
   return stored
 }
 
@@ -294,7 +350,7 @@ async function readVerifiedClone(
  *
  * Preview and creation share this path, so a successful preview is exactly the
  * set of guarantees the write repeats: the source surface folds to the
- * candidate, both host validators accept it, attachment references resolve, a
+ * candidate, every host validator accepts it, attachment references resolve, a
  * workspace owns the cut, and a target already stored for this cut still
  * matches the plan event for event.
  * @param dependencies - host services.
@@ -306,6 +362,7 @@ async function prepareClone(
   request: CloneRequest,
 ): Promise<PreparedClone> {
   request.signal?.throwIfAborted()
+  const inspect = sessionInspector(dependencies.sessionData)
   // Times are derived from the source cut, not the wall clock: the same cut
   // must plan to the identical event prefix so a retry can be recognized as
   // the same clone instead of conflicting with it.
@@ -345,7 +402,7 @@ async function prepareClone(
     )
   }
   assertAttachments(plan.sourceMessages, dependencies.attachments)
-  preflightPlan(plan)
+  preflightPlan(plan, inspect)
   request.signal?.throwIfAborted()
 
   const workspace = await findWorkspace(dependencies, request.sourceId, plan.header.cwd as string)
@@ -357,7 +414,7 @@ async function prepareClone(
     request.signal === undefined ? undefined : { signal: request.signal },
   )
   if (existing === undefined) return { plan, workspace }
-  return { plan, workspace, stored: await readVerifiedClone(dependencies, plan, request.signal) }
+  return { plan, workspace, stored: await readVerifiedClone(dependencies, plan, inspect, request.signal) }
 }
 
 /**
@@ -405,11 +462,12 @@ export async function createSurfaceClone(
 ): Promise<CloneResult> {
   const prepared = await prepareClone(dependencies, request)
   const { plan, workspace } = prepared
+  const inspect = sessionInspector(dependencies.sessionData)
   const targetId = plan.header.id
 
   /** Attach a target that is already durable and finish the reuse result. */
   const finishReuse = async (stored: StoredClone): Promise<CloneResult> => {
-    await attachTarget(dependencies, stored, workspace)
+    await attachTarget(dependencies, stored, workspace, inspect)
     const title = sourceTitleOf(stored.events)
     return {
       id: targetId,
@@ -434,7 +492,7 @@ export async function createSurfaceClone(
     // reporting a failure the user would retry into a duplicate.
     const raced = await dependencies.persistence.stat(targetId).catch(() => undefined)
     if (raced !== undefined) {
-      return finishReuse(await readVerifiedClone(dependencies, plan, request.signal))
+      return finishReuse(await readVerifiedClone(dependencies, plan, inspect, request.signal))
     }
     throw new SurfaceCloneError(
       'PERSIST_FAILED',
@@ -456,19 +514,10 @@ export async function createSurfaceClone(
     await handle.close()
   }
 
-  let stored: StoredClone
-  try {
-    stored = await readStoredClone(dependencies.persistence, targetId, request.signal)
-  } catch (error) {
-    throw new SurfaceCloneError(
-      'TARGET_UNREADABLE',
-      `Stored session ${String(targetId)} could not be read back from disk: ${errorText(error)}. Run /surface-clone attach ${String(targetId)} to retry attachment.`,
-      { cause: error },
-    )
-  }
-  verifyStoredClone(plan, stored.header, stored.events, stored.inheritedEventCount)
+  const stored = await readStoredClone(dependencies, targetId, request.signal)
+  verifyStoredClone(plan, stored.header, stored.events, stored.inheritedEventCount, inspect)
 
-  await attachTarget(dependencies, stored, workspace)
+  await attachTarget(dependencies, stored, workspace, inspect)
   return {
     id: targetId,
     header: stored.header,
@@ -492,16 +541,7 @@ export async function attachExistingClone(
   id: SessionId,
   signal?: AbortSignal,
 ): Promise<{ header: SessionHeader; workspace: Workspace }> {
-  let stored: StoredClone
-  try {
-    stored = await readStoredClone(dependencies.persistence, id, signal)
-  } catch (error) {
-    throw new SurfaceCloneError(
-      'TARGET_UNREADABLE',
-      `Stored session ${String(id)} could not be read: ${errorText(error)}`,
-      { cause: error },
-    )
-  }
+  const stored = await readStoredClone(dependencies, id, signal)
   const listed = dependencies.workspaceRegistry.list().find((workspace) => workspace.sessionIds.includes(id))
   const workspace =
     listed ??
@@ -514,7 +554,6 @@ export async function attachExistingClone(
       `No workspace owns the stored session or its working directory ${JSON.stringify(stored.header.cwd)}; session ${String(id)} was not attached.`,
     )
   }
-  await attachTarget(dependencies, stored, workspace)
+  await attachTarget(dependencies, stored, workspace, sessionInspector(dependencies.sessionData))
   return { header: stored.header, workspace }
 }
-

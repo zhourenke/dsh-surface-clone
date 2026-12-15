@@ -15,9 +15,9 @@ import {
   SessionId,
   SessionSeq,
   deriveEventMessage,
-  foldSurface,
   isSurfaceEvent,
 } from '@deepseek-ai/dsh-session'
+import { foldSurface } from '@deepseek-ai/dsh-session-store'
 import type { Message, MessageId, SystemMessage } from '@deepseek-ai/dsh-llm'
 import type {
   EpochHeader,

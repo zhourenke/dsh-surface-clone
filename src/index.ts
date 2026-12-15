@@ -15,17 +15,18 @@
  * @module @zhourenke/dsh-surface-clone
  */
 
-import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
+import { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-session-data'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type { AttachmentCheckerLike } from './attachments.js'
 import { attachExistingClone, createSurfaceClone, previewSurfaceClone } from './clone.js'
-import type { ColdProjectionLike, CloneDependencies, CloneRequest, ProjectionCacheLike } from './clone.js'
+import type { ColdProjectionLike, CloneDependencies, CloneRequest, ProjectionCacheLike, ProjectionReaderLike } from './clone.js'
 import { SurfaceCloneError, errorText } from './errors.js'
 import {
   USAGE,
@@ -39,7 +40,6 @@ import {
 import type { CloneReport } from './format.js'
 import { snapshotLiveSource } from './source.js'
 import type { LiveAgent } from './source.js'
-import { sourceTitleOf } from './title.js'
 
 export { SurfaceCloneError } from './errors.js'
 export type { SurfaceCloneErrorCode } from './errors.js'
@@ -53,8 +53,11 @@ export type {
   CloneRequest,
   CloneResult,
   ProjectionCacheLike,
+  ProjectionReaderLike,
   WorkspaceRegistryLike,
 } from './clone.js'
+export { inspectSessionLog, sessionInspector } from './inspect.js'
+export type { CloneInspector } from './inspect.js'
 export { planSurfaceClone } from './plan.js'
 export type { ClonePlan, CloneStats, PlanInput } from './plan.js'
 export { preflightPlan, verifyStoredClone } from './preflight.js'
@@ -65,95 +68,44 @@ export type { SessionSettings, ToolHistorySnapshot } from './source.js'
 export const name = 'surface-clone'
 
 /** Host services that must be ready before the command can be registered. */
-export const inject = ['commands', 'sessions', 'sessionPersistence', 'workspaceRegistry']
+export const inject = ['commands', 'sessions', 'sessionData', 'sessionPersistence', 'workspaceRegistry']
 
 /** Command name without the leading slash. */
 const COMMAND_NAME = 'surface-clone'
 
-/** Narrow durable-title lookup faces; both services are optional on a profile. */
+/** The durable-corpus face used to read the titles already in use. */
 interface SessionQueryTitleFace {
   listSessions(signal?: AbortSignal): Promise<readonly { header: SessionHeader }[]>
 }
-interface ProjectionCacheTitleFace {
-  cachedSnapshot(
-    meta: SessionHeader,
+
+/** The projection registry's zero-I/O read, used for the titles already in use. */
+interface CachedProjectionFace {
+  getProjectionsFromCache(
+    header: SessionHeader,
     keys?: readonly string[],
-  ): { values: { title?: unknown } } | undefined
-}
-
-/** The registry's summary key set: units that opt out of list rows are absent. */
-interface SummaryKeysFace {
-  summaryKeys(): ReadonlySet<string>
-}
-
-/** Blankness and last-prompt recency for one Session log. */
-interface ListMetadata {
-  readonly blank: boolean
-  readonly lastPromptAt: number | null
-}
-
-/**
- * Fold the list metadata from a complete session log.
- * @param events - the stored target log in seq order.
- * @returns whether the log holds no turn, and the latest human prompt time.
- */
-function listMetadataOf(events: readonly SessionEvent[]): ListMetadata {
-  let blank = true
-  let lastPromptAt: number | null = null
-  for (const event of events) {
-    if (event.type === 'turn/start') blank = false
-    if (event.type === 'user/message' && event.data.source.kind === 'user') lastPromptAt = event.time
-  }
-  return { blank, lastPromptAt }
-}
-
-/**
- * Read the list metadata the projection block carries.
- * @param values - client values served by the cache, or undefined.
- * @returns the metadata, or undefined when the block does not carry a valid one.
- */
-function metadataOf(values: Readonly<Record<string, unknown>> | undefined): ListMetadata | undefined {
-  const metadata = values?.sessionListMetadata as { blank?: unknown; lastPromptAt?: unknown } | undefined
-  if (typeof metadata?.blank !== 'boolean') return undefined
-  if (metadata.lastPromptAt !== null && typeof metadata.lastPromptAt !== 'number') return undefined
-  return { blank: metadata.blank, lastPromptAt: metadata.lastPromptAt }
-}
-
-/**
- * Keep only the values a list row is allowed to carry.
- * @param values - every client value the cache served for this log.
- * @param keys - the registry's summary key set.
- * @returns the served subset, or undefined when none of the keys is served.
- */
-function pickSummaryValues(
-  values: Readonly<Record<string, unknown>>,
-  keys: ReadonlySet<string>,
-): Record<string, unknown> | undefined {
-  const picked: Record<string, unknown> = {}
-  for (const key of keys) {
-    if (Object.hasOwn(values, key)) picked[key] = values[key]
-  }
-  return Object.keys(picked).length === 0 ? undefined : picked
+    options?: { readonly acceptLowerFormatVersion?: boolean },
+  ): { readonly values: Readonly<Record<string, unknown>> } | undefined
 }
 
 /**
  * Collect durable titles already used by listed sessions.
  *
- * The projection cache is the cheap title read; a missing cache or a failed
- * scan degrades to "no taken titles", which only affects the fork sequence and
- * never the clone itself.
+ * The projection registry's zero-I/O read is the cheap title read; a missing
+ * registry or a failed scan degrades to "no taken titles", which only affects
+ * the fork sequence and never the clone itself.
  * @param ctx - host context.
+ * @param signal - optional cancellation.
  * @returns known durable titles.
  */
 async function collectTakenTitles(ctx: Context, signal?: AbortSignal): Promise<readonly string[]> {
   const query = ctx.get('sessionQuery') as SessionQueryTitleFace | undefined
-  const cache = ctx.get('sessionProjectionCache') as ProjectionCacheTitleFace | undefined
-  if (query?.listSessions === undefined || cache?.cachedSnapshot === undefined) return []
+  const projections = ctx.get('sessionProjections') as CachedProjectionFace | undefined
+  if (query?.listSessions === undefined || projections?.getProjectionsFromCache === undefined) return []
   try {
     const records = await query.listSessions(signal)
     const titles: string[] = []
     for (const record of records) {
-      const title = cache.cachedSnapshot(record.header, ['title'])?.values.title
+      const title = projections.getProjectionsFromCache(record.header, ['title'])?.values.title
       if (typeof title === 'string' && title.trim().length > 0) titles.push(title)
     }
     return titles
@@ -163,44 +115,42 @@ async function collectTakenTitles(ctx: Context, signal?: AbortSignal): Promise<r
   }
 }
 
-/** Publish the cold row through the Web session controller's existing event. */
+/**
+ * Publish the cold row through the Web session controller's existing event.
+ *
+ * The row states what the host's own cold list read states, in the same words:
+ * the header fields, the projection block the registry folded over this log, and
+ * no cell of its own. A block the registry could not serve simply leaves the
+ * projection column out, exactly as a cold list row does, instead of inventing a
+ * copy of the host's list metadata.
+ * @param ctx - host context.
+ * @param header - stored target header.
+ * @param block - cold projection block, or undefined when the registry served none.
+ */
 function publishSession(
   ctx: Context,
   header: SessionHeader,
-  events: readonly SessionEvent[],
   block: ColdProjectionLike | undefined,
 ): void {
   // Live sessions already have their own publisher, including running state.
   if (ctx.sessions.get(header.id) !== undefined) return
 
-  // The cache block is the list's own cold view of this log, so its values and
-  // watermark are announced unchanged. A block that is missing, or whose keys
-  // the summary set does not recognise, degrades to what this log proves.
-  const keys = (ctx.get('sessionProjections') as SummaryKeysFace | undefined)?.summaryKeys()
-  const served = block === undefined || keys === undefined ? undefined : pickSummaryValues(block.values, keys)
-  const metadata = metadataOf(served) ?? listMetadataOf(events)
-  const title = served === undefined ? sourceTitleOf(events) : undefined
-  const projections = served === undefined || block === undefined
-    ? {
-        kind: 'cached' as const,
-        asOfSeq: events.at(-1)?.seq ?? -1,
-        values: {
-          sessionListMetadata: metadata,
-          ...(title === undefined ? {} : { title }),
-        },
-      }
-    : { kind: 'cached' as const, asOfSeq: block.asOfSeq, values: served }
+  const metadata = block?.values.sessionListMetadata as { blank?: unknown; lastPromptAt?: unknown } | undefined
+  const blank = typeof metadata?.blank === 'boolean' ? metadata.blank : false
+  const lastPromptAt = typeof metadata?.lastPromptAt === 'number' ? metadata.lastPromptAt : 0
   const summary = {
     sessionId: header.id,
+    ...(header.parentSession === undefined ? {} : { parentSessionId: header.parentSession }),
+    ...(header.origin === undefined ? {} : { origin: header.origin }),
     ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
-    updatedAt: Math.max(header.createdAt, metadata.lastPromptAt ?? 0),
+    updatedAt: Math.max(header.createdAt, lastPromptAt),
     agentAvailable: false,
     formatStatus: 'current' as const,
     running: false,
-    blank: metadata.blank,
-    ...(header.origin === undefined ? {} : { origin: header.origin }),
-    ...(header.parentSession === undefined ? {} : { parentSessionId: header.parentSession }),
-    projections,
+    blank,
+    ...(block === undefined
+      ? {}
+      : { projections: { kind: 'cached' as const, asOfSeq: block.asOfSeq, values: block.values } }),
   }
   // The Web controller is optional. Its event contract is structural and the
   // host gateway applies the same session access rules as for native forks.
@@ -212,11 +162,13 @@ function publishSession(
 /** Collect the host services used by one command invocation. */
 function dependenciesOf(ctx: Context): CloneDependencies {
   return {
+    sessionData: ctx.sessionData,
     persistence: ctx.sessionPersistence,
     workspaceRegistry: ctx.workspaceRegistry,
     projections: ctx.sessions.messageProjections,
+    projectionReader: ctx.get('sessionProjections') as ProjectionReaderLike | undefined,
     projectionCache: ctx.get('sessionProjectionCache') as ProjectionCacheLike | undefined,
-    publishSession: (header, events, projections) => publishSession(ctx, header, events, projections),
+    publishSession: (header, projections) => publishSession(ctx, header, projections),
     attachments: ctx.get('attachments') as AttachmentCheckerLike | undefined,
     titleReader: { list: (signal) => collectTakenTitles(ctx, signal) },
     logger: ctx.logger,
@@ -295,7 +247,7 @@ async function execute(ctx: Context, invocation: CommandInvocation): Promise<Com
       })
       return { kind: 'success', text: recoveredText(line) }
     }
-    const source = snapshotLiveSource(agent)
+    const source = await snapshotLiveSource(agent)
     const request: CloneRequest = {
       sourceId: source.id,
       sourceHeader: source.header,

@@ -2,28 +2,40 @@
  * Durable creation, read-back verification, workspace attachment, and retry.
  *
  * This layer never calls a model and never runs a tool. It reuses the official
- * cold-write path (`create → append → flush → close → cold read → attach`).
+ * cold-write path (`create → append → flush → close → cold read → attach`) and
+ * the host's own Session data to read the result back.
  *
  * @module @zhourenke/dsh-surface-clone/clone
  */
 import type { Message } from '@deepseek-ai/dsh-llm';
-import { SessionLogOffset } from '@deepseek-ai/dsh-session';
-import type { SessionEvent, SessionHeader, SessionId, SessionMessageProjection } from '@deepseek-ai/dsh-session';
+import type { Session, SessionEvent, SessionHeader, SessionId, SessionMessageProjection } from '@deepseek-ai/dsh-session';
+import type { ReadonlySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data';
 import type SessionPersistence from '@deepseek-ai/dsh-session-persistence';
 import type { Workspace } from '@deepseek-ai/dsh-workspace';
 import type { AttachmentCheckerLike } from './attachments.js';
 import type { CloneStats } from './plan.js';
 import type { SessionSettings, ToolHistorySnapshot } from './source.js';
-/** One cold projection block: the cache's own watermark and whole wire values. */
+/** One cold projection block: the watermark and the whole values a list row carries. */
 export interface ColdProjectionLike {
     /** Seq of the last event the values reflect, in the cache's sequence space. */
     readonly asOfSeq: number;
     /** Whole client values by registered projection key. */
     readonly values: Readonly<Record<string, unknown>>;
 }
-/** The narrow projection-cache face used after a successful write. */
+/** The narrow projection-registry face used for the published list row. */
+export interface ProjectionReaderLike {
+    /** Keys a Session summary carries. */
+    summaryKeys(): ReadonlySet<string>;
+    /** Fold the selected units over one Session or its data view. */
+    getProjections(subject: Session | ReadonlySessionData, keys?: ReadonlySet<string>): {
+        readonly asOfSeq: number;
+        readonly values: Readonly<Record<string, unknown>>;
+    };
+}
+/** The narrow projection-cache face used to make a cold row durable. */
 export interface ProjectionCacheLike {
-    coldSnapshot(meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[]): ColdProjectionLike;
+    /** Durably checkpoint every persisted state of one Session now. */
+    write(session: Session): Promise<void>;
 }
 /** The narrow workspace-registry face used for attachment. */
 export interface WorkspaceRegistryLike {
@@ -37,16 +49,20 @@ export interface TitleReaderLike {
 }
 /** Host services the operation needs. */
 export interface CloneDependencies {
+    /** Session data: validates a stored log and exposes its state cells. */
+    readonly sessionData: SessionDataService;
     /** Durable session storage. */
     readonly persistence: SessionPersistence;
     /** Workspace membership registry. */
     readonly workspaceRegistry: WorkspaceRegistryLike;
     /** Installed message projections for the live surface. */
     readonly projections: readonly SessionMessageProjection[];
+    /** Optional projection registry, used to publish and to checkpoint the cold row. */
+    readonly projectionReader?: ProjectionReaderLike;
     /** Optional persisted-projection cache. */
     readonly projectionCache?: ProjectionCacheLike;
     /** Publish a durable session to the current session list after workspace attachment. */
-    readonly publishSession?: (header: SessionHeader, events: readonly SessionEvent[], projections: ColdProjectionLike | undefined) => void;
+    readonly publishSession?: (header: SessionHeader, projections: ColdProjectionLike | undefined) => void;
     /** Optional attachment store used to verify visible attachment references. */
     readonly attachments?: AttachmentCheckerLike;
     /** Optional durable-title reader used to choose the next fork sequence. */
