@@ -39,7 +39,7 @@ dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 
 这适合在同一工作区另开对话。需要保留被压缩遮蔽的原文、工具重试过程或当前任务状态时，请保留源会话。克隆只带走用于续接的历史和会话级开关；源会话的目标、后台任务以及团队任务都留在原处。
 
-## 遇到问题
+## 常见问题
 
 - **会话还在响应或有排队消息。** 等当前轮次结束，处理完排队消息后再预览。
 - **空会话、子代理会话或未归入工作区。** 从有可续接历史、且属于工作区的主会话执行命令。
@@ -54,13 +54,9 @@ dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 dsh plugin --profile web remove @zhourenke/dsh-surface-clone
 ```
 
-如果最初是手工挂载本地目录，从该 profile 的 `package.json` 中移除 `dsh.profile.bundles` 里的本插件条目，再移除相应的插件链接。卸载后重启 DSH，已经创建的会话仍可使用。
-
 ## 兼容性
 
 在 v0.3.0-rc.2（2026-12）下测试通过。
-
-本版只面向 `0.3.0-rc.2` 这一基线。范围之外的宿主（例如上一代的 `0.2.2-rc.5`）会被宿主判为不兼容而**静默跳过**——插件不激活，也不会报错。
 
 ## 许可证
 

@@ -39,7 +39,7 @@ When you're ready, send this command on its own in the same session.
 
 Use this to start a separate conversation in the same workspace. Keep the source session if you need earlier messages excluded by compaction, tool retry history, or the current task state. The clone takes only the history it needs to continue and the session-level switches; goals, background jobs, and team tasks stay with the source.
 
-## Troubleshooting
+## FAQ
 
 - **The session is still responding or has queued messages.** Wait for the current turn to finish and deal with any queued messages before running the preview again.
 - **The session is empty, belongs to a subagent, or has no workspace.** Run the command from a top-level session with history to continue from and a workspace it belongs to.
@@ -54,13 +54,9 @@ If you installed the plugin using the command above, remove it from the profile 
 dsh plugin --profile web remove @zhourenke/dsh-surface-clone
 ```
 
-If you linked a local checkout manually, remove the plugin's entry under `dsh.profile.bundles` in the profile's `package.json`, then remove the plugin link. Restart DSH after uninstalling. You can still use sessions you already cloned.
-
 ## Compatibility
 
 Tested with v0.3.0-rc.2 (December 2026).
-
-This release targets the `0.3.0-rc.2` baseline only. A host outside that range (for example the previous `0.2.2-rc.5`) is judged incompatible and **skipped silently** — the plugin does not activate and reports no error.
 
 ## License
 
