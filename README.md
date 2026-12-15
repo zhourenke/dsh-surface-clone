@@ -12,7 +12,7 @@
 dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 ```
 
-安装后重启 DSH，再回到 Web 界面。若使用其他 profile，把命令里的 `web` 换成实际名称。插件无需配置，命令由用户在对话输入框中执行。
+启用了热重载的 profile（`web` 默认如此）无需重启，回到 Web 界面即可；未启用热重载的 profile 需要重启 DSH。若使用其他 profile，把命令里的 `web` 换成实际名称。插件无需配置，命令由用户在对话输入框中执行。
 
 ## 快速上手
 
@@ -58,7 +58,9 @@ dsh plugin --profile web remove @zhourenke/dsh-surface-clone
 
 ## 兼容性
 
-在 v0.2.2-rc.5（2026-12）下测试通过。
+在 v0.3.0-rc.2（2026-12）下测试通过。
+
+本版只面向 `0.3.0-rc.2` 这一基线。范围之外的宿主（例如上一代的 `0.2.2-rc.5`）会被宿主判为不兼容而**静默跳过**——插件不激活，也不会报错。
 
 ## 许可证
 

@@ -12,7 +12,7 @@ When DSH compacts a long session, the model continues from a summary and may no 
 dsh plugin --profile web add "github:zhourenke/dsh-surface-clone"
 ```
 
-Restart DSH after installation, then return to the Web interface. If you use a different profile, replace `web` with its name. The plugin is ready to use with no configuration. Run its commands in the chat input.
+A profile with hot reload enabled (the `web` profile has it by default) needs no restart; return to the Web interface. A profile without it needs a DSH restart. If you use a different profile, replace `web` with its name. The plugin is ready to use with no configuration. Run its commands in the chat input.
 
 ## Quick start
 
@@ -58,7 +58,9 @@ If you linked a local checkout manually, remove the plugin's entry under `dsh.pr
 
 ## Compatibility
 
-Tested with v0.2.2-rc.5 (December 2026).
+Tested with v0.3.0-rc.2 (December 2026).
+
+This release targets the `0.3.0-rc.2` baseline only. A host outside that range (for example the previous `0.2.2-rc.5`) is judged incompatible and **skipped silently** — the plugin does not activate and reports no error.
 
 ## License
 

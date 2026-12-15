@@ -4,7 +4,7 @@
 
 ## 1. 设计边界
 
-- **只迁移当前 surface。** 输入是源会话在一个切点上的 `snapshotEvents()` 与 `deriveMessages()`；输出是一个全新的、`isSeeded: false`、`delegationDepth: 0` 的 V4 会话。
+- **只迁移当前 surface。** 输入是源会话在一个切点上的 `readEvents()` 与 `deriveMessages()`；输出是一个全新的、`isSeeded: false`、`delegationDepth: 0` 的 V4 会话。
 - **零模型调用、零工具执行。** 所有工作都是纯数据转换 + 宿主持久化；命令处理器不访问 `llm` 或 `tools` 服务。
 - **严格模式。** 无法证明等价的输入直接拒绝，绝不静默摘要、截断、补造 `tool/result` 或退回全量 fork。
 - **源 Agent 的运行时状态不迁移。** 运行中的工具执行器、审批、后台任务、子代理运行状态仍属于源会话；首版要求源 Agent `status === 'idle'` 且 inbox 为空。
@@ -19,8 +19,9 @@
 | `src/index.ts` | 插件入口、`/surface-clone` 命令、`preview/apply/attach` 解析、`apply()` 注册 |
 | `src/source.ts` | 活的切点快照（含 `toolHistory()`）、settled 检查、顶层会话准入、有效状态提取 |
 | `src/plan.ts` | 纯规划器：surface 顺序 → 合法 turn/step 骨架，重发射消息、工具配对与工具声明系列；目标 id 由计划事件算出 |
-| `src/preflight.ts` | 写盘前双重宿主校验（含 `toolHistory()`/`requestHeader()` 等价）+ 写后冷读复验 |
-| `src/clone.ts` | 准备路径（`prepareClone`）、预览（`previewSurfaceClone`）、持久化编排、幂等复用、工作区挂接、挂接失败重试 |
+| `src/preflight.ts` | 写盘前宿主校验（分离 Session 折叠 + V4 关系 + 消息深等）+ 写后冷读复验 |
+| `src/inspect.ts` | 用宿主自己的 Session data 构造分离 Session（候选日志与已落盘日志共用同一条路径） |
+| `src/clone.ts` | 准备路径（`prepareClone`）、预览（`previewSurfaceClone`）、持久化编排、幂等复用、工作区挂接、冷投影块与缓存检查点、挂接失败重试 |
 | `src/title.ts` | 源 durable 标题读取、fork 序号递增、避开已占用标题 |
 | `src/attachments.ts` | 可见附件在宿主机文件上的可达性检查 |
 | `src/format.ts` | 命令结果文案：唯一的 `CloneReport` 字段集，全部多行，供可展开命令卡片使用 |
@@ -83,7 +84,7 @@ turn/end {kind:'completed'}
 
 - 不含 `developer/message` 的源只复制最新 `request/header`（provider/model/reasoning/sampling/tools）。目标的 `modelSelection` 投影会由该 header 得到 `lastUsed`，从而按源模型路由继续。
 - 含 `developer/message` 的源复制整个当前声明系列：最后一个 reset 点之后的所有 `request/header`，加上这些可见 developer message 所引用的历史 header。这样目标折叠出的 `toolHistory()` 与源逐项相等，下一次请求的 provider 工具声明与 developer 消息过滤结果也一致。
-- 折叠等价由宿主自己证明：`Session.create(candidate).toolHistory()` 与源会话 `toolHistory()` 深等，且 `requestHeader()` 与源最新 header 深等；任一不等就拒绝。`sourceToolHistory` 由 `LiveSession.toolHistory()` 提供，缺失时含工具增删的源直接拒绝，因为无法证明等价。
+- 折叠等价由宿主自己证明：把候选日志交给宿主自己的 Session data（`checkSessionLog` + `ArraySessionData`，不开存储）并让 Session Store 构造分离 Session，其 `toolHistory()` 与源会话 `toolHistory()` 深等、`requestHeader()` 与源最新 header 深等；任一不等就拒绝。`sourceToolHistory` 由 `LiveSession.toolHistory()` 提供，缺失时含工具增删的源直接拒绝，因为无法证明等价。
 - 被 compaction 遮蔽的 developer message 不进入目标。若它属于更早的声明系列，后续 reset 已经清除其 update，折叠结果不受影响；若它仍属于当前系列（遮蔽后没有新请求重置系列），源与目标的折叠结果必然不同，因此明确拒绝 `UNSUPPORTED_TOOL_HISTORY`。
 - 若源在最后一个 header 之后还有 pending `model/selection`，一并复制，目标的 `next` 选择与源保持一致。
 - `agent-preset/selected` 与 `working-directory/change` 一并复制；header 的 `agentPreset` 取有效预设。
@@ -120,29 +121,33 @@ sha256("dsh-surface-clone:v2\n" + sourceId + "\n" + cwd + "\n" + preset + "\n" +
 复用官方导入器的冷创建路径：
 
 ```text
-preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
+preflight (checkSessionLog + 分离 Session 折叠 + restoreReleasedV4Artifact + message deep-equal)
 → sessionPersistence.create(header, { inheritedEventCount: 0 })
 → handle.append(events)
 → handle.flush()
 → handle.close()
-→ open(id, 'read') + read(0)
-→ restoreReleasedV4Artifact + Session.create + message deep-equal
+→ sessionData.open(id, { mode: 'read' }) + readEvents()
+→ restoreReleasedV4Artifact + 分离 Session 折叠 + message deep-equal
 → workspace.attachSession(id)
-→ optional projectionCache.coldSnapshot(header, inheritedCut, events)
+→ optional projectionCache.write(分离 Session)（把冷行写进持久缓存）
+→ optional sessionProjections.getProjections(data, summaryKeys())（冷投影块）
 → api-session/added（已落盘的冷会话摘要，携带同一份冷投影块）
 ```
 
-- `Session.create` 校验消息形状与 surface 折叠；`restoreReleasedV4Artifact` 校验 V4 header、词汇表、生命周期、工具配对与所有权。
+- 分离 Session 校验消息形状与 surface 折叠（宿主自己的 `checkSessionLog` 先校验 header、事件外壳、序号与继承切点）；`restoreReleasedV4Artifact` 校验 V4 header、词汇表、生命周期、工具配对与所有权。
 - JSONL 冷读在 `finish()` 里再次跑 `assertReleasedV4Relationships`，所以写后回读是真正的冷读门槛。
-- 冷投影块在挂接之后读一次：既写回持久缓存行，也作为 `api-session/added` 的 `values`/`asOfSeq`，按 `summaryKeys()` 过滤后原样发布。于是发布的列表行与宿主自己的冷行来自同一次折叠，没有手写投影。
-- 缓存缺失或折叠失败时，行里只带这份日志能证明的单元格：`sessionListMetadata`，以及存在时的 `title`；缺失的 title 保持未知，不发布为 `null`。
+- 冷投影块由宿主自己的投影注册表折叠：`sessionProjections.getProjections(data, summaryKeys())` 一次读只算汇总键，返回值原样作为 `api-session/added` 的 `values`/`asOfSeq`。插件不再自己折列表元数据，也不再自己过滤键——那两件事都是宿主投影单元本身。
+- 克隆不会进会话存储，所以投影缓存不会替它写行。挂接前后各做一件事：`projectionCache.write(分离 Session)` 把冷行写进持久缓存（失败只记日志），`getProjections` 读同一个日志给出发布块。于是发布的行与刷新后列表读到的冷行来自同一份状态，标题在刷新后仍在。
+- 注册表缺失或折叠失败时，行里不带投影块，只留 header 事实（`sessionId`/`cwd`/`origin`/`parentSessionId`/`updatedAt`/`blank`）——这与宿主自己的冷行在缓存无行时的形状一致，插件不另造一份列表元数据。
 - 发布失败只记录日志。会话已经落盘并挂接，命令仍报成功，需要时用 `attach` 重新发布；创建、复用和 `attach` 都走同一条挂接与发布路径。
 - `projectionCache` 是可选服务。Web 使用同一个 `api-session/added` 事件接收原生会话，按会话权限转发，客户端按 ID 合并。不为发布摘要激活 Agent。
 
 ## 8. 依赖与安装形态
 
 - 宿主包全部是 `peerDependencies`（optional），运行时从插件自己的 `node_modules` 解析（本工作区用连接点安装）。没有把宿主服务实例或品牌对象传给插件自己的纯函数校验器，所以不会出现跨副本的模块私有状态问题。
-- 如果从 git 安装，pnpm 不会自动安装 optional peer；那时需要保证 `@deepseek-ai/dsh-session`、`@deepseek-ai/dsh-session-format-v3-to-v4`、`@deepseek-ai/dsh-commands/brand` 等可从插件目录解析。当前 README 只承诺连接点安装，不承诺 GitHub 一条命令安装。
+- 如果从 git 安装，pnpm 不会自动安装 optional peer；那时需要保证 `@deepseek-ai/dsh-session`、`@deepseek-ai/dsh-session-store`、`@deepseek-ai/dsh-session-data`、`@deepseek-ai/dsh-session-format-v3-to-v4`、`@deepseek-ai/dsh-commands` 等可从插件目录解析。当前 README 只承诺连接点安装，不承诺 GitHub 一条命令安装。
+- `inject` 里的 `sessionData` 是硬依赖：候选日志的分离 Session 必须由宿主的 Session data 服务构造，没有它就证明不了 `toolHistory()` / `requestHeader()` 等价。
+- 分离 Session 的 state cell 挂在 Session data 服务的 State Map 上，随服务存活而不随 data 释放；一次命令会造几个（预检、回读、缓存检查点），数量与命令次数同阶，可接受，但不要在循环里反复构造。
 - 新增内部模块时，`package.json` 的 `files` 必须覆盖 `lib/**/*.js`；只列 `lib/index.js` 会让安装载荷缺模块，而本地 `pnpm test` 仍然全绿。
 
 ## 9. 测试矩阵
@@ -161,9 +166,10 @@ preflight (Session.create + restoreReleasedV4Artifact + message deep-equal)
 - 真实 JSONL：V4 写盘、冷读、第二进程读取、同 cut 复用、挂接失败重试、目标冲突、PTC 与两种修复结果的落盘回读
 - 幂等指纹：同一表面上追加 `command/run`/`command/done` 后仍得到同一 id 与逐事件相同的计划，并且真实落盘时复用而不是新建；少一个 turn 的表面得到不同 id；**改了会话开关的表面同样得到不同 id**
 - 会话开关：权限预设、sandbox、审批、团队协作、计划模式都按 log-only 复制且 `surfaceOp` 为空，`plan.settings` 与记录一致；源没记录过任何开关时计划里一条也不多出；报告体在 preview 与 apply 里都带上这些开关行
-- 列表行：缓存冷块按 summary 键过滤后原样发布、缺失 title 不发布、发布抛错不影响克隆、缓存抛错降级为日志可证的单元格
+- 列表行：投影注册表按 `summaryKeys()` 折叠出的块原样发布、发布抛错不影响克隆、缓存写抛错只记日志且行不带投影块
 - 标题：源 durable 标题 + 序号、全角/半角括号递增、已占用标题跳过、V4 校验、消息不变
 - 命令路径：preview 不写盘、preview 与 apply 的报告体逐字相同（新建与复用两种预览都是）、preview 预告会复用仍不写盘、apply 创建、apply 复用、attach、busy/inbox、未知参数转发为普通消息
+- 分离 Session：夹具与回读都走宿主自己的 `checkSessionLog` + `ArraySessionData` + `Session.fromData`，所以每条用例同时覆盖宿主的 header/序号/继承切点校验与 surface 重放
 
 尚未自动化的验收（需要真实 Web 宿主）：
 
