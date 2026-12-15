@@ -51,7 +51,11 @@ For example, the clone keeps the team collaboration setting, but not the team me
 
 **The clone was saved but not added to the workspace. What should I do?** Run the `/surface-clone attach <session-id>` command from the error message. It already includes the clone’s ID. You don’t need to make another copy.
 
-**Why isn’t the command available?** Under **Plugins → Installed plugins**, check that **Surface Clone** is on and look for a loading error or restart notice.
+**Why isn’t the command listed when I type `/`?** DSH Web only suggests `/surface-clone` at the start of the entire message. Starting a new line after other text doesn’t count. If the command is missing even in an empty input, check that **Surface Clone** is on under **Plugins → Installed plugins** and look for a loading error or restart notice.
+
+**How do I mention a command without running it?** Put your question first, as in “What does `/surface-clone preview` do?”
+
+If you insert the command before existing text, DSH offers completion but passes the rest of the draft to the plugin too. `/surface-clone preview` runs a preview; `/surface-clone preview please explain` does not. In the latter case, the plugin tries to send the entire draft as a regular message. If you see only a command card and no outgoing message, expand the card to copy the original text.
 
 ## Disable or uninstall
 
